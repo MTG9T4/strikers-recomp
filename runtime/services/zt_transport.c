@@ -2,7 +2,7 @@
  * Embedded libzt only. No native guest socket, adapter or routing changes.
  * Vendored libzt's Apache-2.0 C API; see runtime/provenance.json. */
 #include <winsock2.h>
-#include <windows.h>
+#include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

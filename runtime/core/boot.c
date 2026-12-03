@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <malloc.h>
 #include <math.h>
-#include <windows.h>
+#include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
 

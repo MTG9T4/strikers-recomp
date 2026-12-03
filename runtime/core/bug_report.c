@@ -13,7 +13,7 @@
  * Every text file of a report has the Windows account and PC name taken out of it (report_redact_file), and strikers.ini
  * its private values (report_copy_settings). */
 #define COBJMACROS
-#include <windows.h>
+#include "plat.h"
 #include <wincodec.h>
 #include <intrin.h>
 #include <stdio.h>

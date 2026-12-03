@@ -3,7 +3,7 @@
  * A mod's file is read instead of the game's file of the same path (or added, when the game has none); folders a mod
  * adds are listed. Mods are taken in name order and the first one that has a file wins. A mod is off while its folder
  * has a file named "disabled" (Settings > Mods switches that). Read once at start-up; nothing of the game is changed. */
-#include <windows.h>
+#include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

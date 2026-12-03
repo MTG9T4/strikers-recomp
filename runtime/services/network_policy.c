@@ -2,7 +2,7 @@
  * Strikers project code; offline registration boundary. */
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include "network_policy.h"
 #include "zt_transport.h"
 #include "group_client.h"

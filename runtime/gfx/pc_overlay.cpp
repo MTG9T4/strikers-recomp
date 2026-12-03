@@ -4,7 +4,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VK_NO_PROTOTYPES
 #define IMGUI_IMPL_VULKAN_NO_PROTOTYPES
-#include <windows.h>
+#include "plat.h"
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>

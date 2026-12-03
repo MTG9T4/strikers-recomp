@@ -13,7 +13,7 @@
 #if defined(STRIKERS_ENABLE_FFMPEG) && defined(_WIN32) && defined(__has_include)
 #if __has_include(<libavcodec/avcodec.h>)        /* else: no fallback (nnmovie_mf.c checks the same) */
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

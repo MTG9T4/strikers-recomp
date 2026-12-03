@@ -9,7 +9,7 @@
  * Environment switches of the test scripts (STRIKERS_RENDERER, STRIKERS_VK_DEVICE, STRIKERS_VK_PRESENT) win over the file.
  * The strikers_controllers.ini reader of nnpad_sdl.c is built around its device sections and is not reusable here: this file has
  * its own 30-line reader (key = value, ';' or '#' comments, section headers ignored). */
-#include <windows.h>
+#include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

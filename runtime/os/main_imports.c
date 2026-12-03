@@ -3,7 +3,7 @@
  * Pure object/codec/math helpers remain in sdk.elf; no fake SDK object layouts. */
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include "sdklift.h"
 
 #define A0 c->x[0]

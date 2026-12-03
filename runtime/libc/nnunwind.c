@@ -26,7 +26,7 @@
  *     function that called back into the guest): no handler before that point = terminate.
  *   - Main frames resume through game_eh_bind. Missing cleanup or handler entries terminate explicitly.
  * Environment: STRIKERS_UNWIND_LOG=1 prints every frame of every throw (the first 3 throws are always summarised). */
-#include <windows.h>
+#include "plat.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>

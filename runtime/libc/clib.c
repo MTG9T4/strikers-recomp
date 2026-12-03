@@ -11,7 +11,7 @@
 #include <math.h>
 #include <time.h>
 #include <malloc.h>
-#include <windows.h>
+#include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
 

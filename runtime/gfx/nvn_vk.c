@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include <shlobj.h>
 /* the Khronos headers of the Vulkan SDK (VULKAN_HEADERS, -I in build_exe.py) */
 #define VK_USE_PLATFORM_WIN32_KHR

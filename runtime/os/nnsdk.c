@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <malloc.h>
-#include <windows.h>
+#include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
 #include "gfx_options.h"

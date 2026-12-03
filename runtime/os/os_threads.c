@@ -11,7 +11,7 @@
 #include <stdarg.h>
 #include <malloc.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include <tlhelp32.h>
 #include "host_cpu.h"
 #include "hostrt.h"

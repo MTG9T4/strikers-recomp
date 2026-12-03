@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <windows.h>
+#include "plat.h"
 #include <shlwapi.h>
 #include "host_cpu.h"
 #include "hostrt.h"

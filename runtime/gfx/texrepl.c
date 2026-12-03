@@ -7,7 +7,7 @@
  * A replacement of another size is scaled to the texture's size (box filter); smaller mip levels are made from it. The
  * block-compressed formats (BC1-7) would need encoding again and are left as the game has them. Colours are as the dump
  * shows them (sRGB stays sRGB). The PNGs are read with Windows' WIC. */
-#include <windows.h>
+#include "plat.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

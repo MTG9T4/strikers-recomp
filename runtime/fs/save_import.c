@@ -8,7 +8,7 @@
  * The file format is the console's and is the same in all of them: a tagged container (magic F28555EE, version 2,
  * a record table, then the records end to end; tools/audit/inspect_save.py describes it). A file that fails that check
  * is never staged. Paths are UTF-8: the host runs with the UTF-8 code page (tools/release/host.manifest). */
-#include <windows.h>
+#include "plat.h"
 #include <commdlg.h>
 #include <stdio.h>
 #include <stdlib.h>

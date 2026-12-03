@@ -9,7 +9,7 @@
  * 7 legacy arithmetic, 8 keys held, 9 arithmetic, A store register, C0 compare register. Anything else stops that cheat.
  * A fault (a pointer that is not there yet) skips that cheat for the frame; repeated faults switch it off.
  * Never while in a Local Wireless room (it would change only this player's game): cheats wait until the room is left. */
-#include <windows.h>
+#include "plat.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

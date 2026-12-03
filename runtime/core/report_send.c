@@ -4,7 +4,7 @@
  * (percent-encoded UTF-8). The answer is {"id":"R-XXXXXX"} or {"error":"..."}.
  * HTTPS only (TLS 1.2 or newer, Windows' certificate checks, never disabled), except plain http to 127.0.0.1 for a local
  * test receiver; no redirects; the system proxy. */
-#include <windows.h>
+#include "plat.h"
 #include <winhttp.h>
 #include <ctype.h>
 #include <stdio.h>

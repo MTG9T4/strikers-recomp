@@ -3,7 +3,7 @@
  * Adapted for Strikers; see docs/phase2-runtime.md. */
 /* The album: pictures of the Capture button, kept in <userdata>\album (<userdata> = %STRIKERS_USERDATA% or ..\userdata) as
  * <date>_<time>_<nn>.bmp (32-bit BMP; a console stores JPEG). The game imports no nn::album function. */
-#include <windows.h>
+#include "plat.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

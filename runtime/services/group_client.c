@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Native overlay group service. Independent of Nintendo account/NEX services.
  * Windows certificate validation; fixed configured origin; no guest URL access. */
-#include <windows.h>
+#include "plat.h"
 #include <winhttp.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
