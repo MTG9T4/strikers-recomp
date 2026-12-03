@@ -23,17 +23,40 @@ static std::wstring root_, selected_[3];
 // The game comes from the ExeFS and RomFS folders the player extracted from their own Switch (installer/game_files.py).
 static bool folders_=true;
 static int rows_=2;               // the chosen paths: ExeFS and RomFS folders
+// Wine and Proton (Linux, Steam Deck): ntdll exports wine_get_version.
+static bool under_wine(){
+    HMODULE ntdll=GetModuleHandleW(L"ntdll.dll");
+    return ntdll&&GetProcAddress(ntdll,"wine_get_version");
+}
 static bool pick_folder(HWND owner,std::wstring &out){
     IFileOpenDialog *dialog=nullptr;bool ok=false;
     if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog))))return false;
     DWORD options=0;dialog->GetOptions(&options);
-    dialog->SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR|FOS_DONTADDTORECENT);
+    // Wine's folder picker lists folders only, so an ExeFS or RomFS folder looks empty and players thought their files
+    // were missing (RecompLauncher report, Proton on Zorin OS, 2026-12-03). Under Wine the picker shows the files and the
+    // player picks any file inside the folder; the folder is the one that file is in.
+    const bool files=under_wine();
+    options|=FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR|FOS_DONTADDTORECENT;
+    if(files){
+        options|=FOS_FILEMUSTEXIST;
+        static const COMDLG_FILTERSPEC all[]={{L"All files",L"*.*"}};
+        dialog->SetFileTypes(1,all);
+        dialog->SetTitle(L"Open the folder and pick a file in it: main.npdm for ExeFS, global.data for RomFS");
+        dialog->SetOkButtonLabel(L"Use this file's folder");
+    }else options|=FOS_PICKFOLDERS;
+    dialog->SetOptions(options);
     IShellItem *item=nullptr;
     if(SUCCEEDED(dialog->Show(owner))&&SUCCEEDED(dialog->GetResult(&item))){
         PWSTR path=nullptr;if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&path))){out=path;CoTaskMemFree(path);ok=true;}
         item->Release();
     }
-    dialog->Release();return ok;
+    dialog->Release();
+    if(ok&&files){
+        size_t slash=out.find_last_of(L"\\/");
+        if(slash==std::wstring::npos||slash==0)return false;
+        out.resize(slash==2&&out[1]==L':'?3:slash);   // keep the drive's own backslash: Z:\ stays Z:\, not Z:
+    }
+    return ok;
 }
 static HANDLE log_=INVALID_HANDLE_VALUE;
 static HANDLE children_;
