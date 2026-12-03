@@ -5,7 +5,11 @@
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 
+#ifdef _WIN32
 __declspec(dllimport) int lifted_add(int a, int b);
+#else
+int lifted_add(int a, int b);        /* macOS / Linux: tools/posix/build.py --smoke links libstrikers_game */
+#endif
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
@@ -19,6 +23,15 @@ int main(int argc, char **argv) {
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "smoke", 1, "smoke", 1, VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, n, exts };
+#ifdef __APPLE__
+    /* MoltenVK is a portability driver: the loader lists it only when the instance asks for portability enumeration */
+    const char *mac_exts[16];
+    for (Uint32 i = 0; i < n && i < 14; i++) mac_exts[i] = exts[i];
+    mac_exts[n] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    ci.enabledExtensionCount = n + 1;
+    ci.ppEnabledExtensionNames = mac_exts;
+    ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
     VkInstance inst;
     if (create(&ci, NULL, &inst) != VK_SUCCESS) { printf("vkCreateInstance failed\n"); return 1; }
 

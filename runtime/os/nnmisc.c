@@ -15,9 +15,22 @@
  * (below). */
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
 #include <malloc.h>
+#endif
 #include "plat.h"
+#ifdef _WIN32
 #include <wincrypt.h>
+#else
+#include "gfx_posix.h"
+#include <SDL3/SDL.h>
+#ifdef PLAT_MACOS
+#include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/md5.h>
+#include <openssl/sha.h>
+#endif
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 #include "gfx_options.h"
@@ -162,11 +175,13 @@ extern volatile LONG g_guest_frozen;
 static volatile LONG g_oe_poll_count;
 static int g_oe_exit_requested;                           /* defined with the exit request code below */
 #define OE_MSG_RESUME 16u
+#ifdef _WIN32
 static BOOL CALLBACK oe_find_window(HWND w, LPARAM out) {
     DWORD pid = 0;
     if (GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId() && IsWindowVisible(w) && !GetWindow(w, GW_OWNER)) { *(HWND *)out = w; return FALSE; }
     return TRUE;
 }
+#endif
 static DWORD WINAPI oe_watch(LPVOID pause) {
     static const char *const k_test_state[] = {"", "not active (another program has the focus)", "minimised"};
     const char *test = getenv("STRIKERS_FOCUS_TEST");
@@ -183,12 +198,19 @@ static DWORD WINAPI oe_watch(LPVOID pause) {
             if (test_phase > 0)
                 printf("nn::oe: focus test: %s for %llu ms: the game's main loop polled %ld times\n", k_test_state[test_phase],
                        (unsigned long long)(GetTickCount64() - phase_at), (long)(g_oe_poll_count - phase_polls));
+#ifdef _WIN32
             if (test_phase == 1) EnumWindows(oe_find_window, (LPARAM)&w);
+#endif
             if (test_phase == 0) g_oe_was_foreground = 1;  /* never the foreground window, so from now on another program has the focus */
+#ifdef _WIN32
             else if (test_phase == 1 && w) { g_oe_window = w; ShowWindow(w, SW_SHOWMINNOACTIVE); }
+#endif
             else {                                        /* restored (or no window on screen to minimise: STRIKERS_SHOW=1 for a test copy) */
+#ifdef _WIN32
                 if (test_phase == 2) ShowWindow(g_oe_window, SW_SHOWNOACTIVATE);
-                else printf("nn::oe: focus test: no window on screen to minimise (a test copy needs STRIKERS_SHOW=1)\n");
+                else
+#endif
+                printf("nn::oe: focus test: no window on screen to minimise (a test copy needs STRIKERS_SHOW=1)\n");
                 g_oe_was_foreground = 0;                  /* a window that was never the foreground window counts as in focus again */
                 test_phase = 2;
             }
@@ -332,20 +354,34 @@ static void settings_CodeEqualsLanguage(Ctx *c) {         /* operator==(const La
 static uint64_t desired_language(void) {
     static uint64_t cached;
     if (cached) return cached;
-    char name[LOCALE_NAME_MAX_LENGTH * 3] = "", pick[16] = "en-US";
+    char name[256] = "", pick[16] = "en-US";
     const char *env = getenv("STRIKERS_LANGUAGE"), *from = "Windows display language";
     const char *ini = gfx_options()->language;
+#ifdef _WIN32
     wchar_t wname[LOCALE_NAME_MAX_LENGTH] = L"";
     ULONG count = 0, size = 0;
+#endif
     if (env && env[0]) { snprintf(name, sizeof name, "%s", env); from = "STRIKERS_LANGUAGE"; }
     else if (ini[0]) { snprintf(name, sizeof name, "%s", ini); from = "strikers.ini language"; }
     else {
+#ifdef _WIN32
         /* the display language of the user interface, not the regional format */
         wchar_t list[512];
         size = 512;
         if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, list, &size) && count > 0) wcsncpy(wname, list, LOCALE_NAME_MAX_LENGTH - 1);
         else GetUserDefaultLocaleName(wname, LOCALE_NAME_MAX_LENGTH);
         WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof name, NULL, NULL);
+#else
+        from = "system language";
+        int count = 0;
+        SDL_Locale **locales = SDL_GetPreferredLocales(&count);
+        if (locales && count > 0) {
+            const SDL_Locale *locale = locales[0];
+            snprintf(name, sizeof name, "%s%s%s", locale->language, locale->country ? "-" : "",
+                     locale->country ? locale->country : "");
+        }
+        SDL_free(locales);
+#endif
     }
     const PcLanguage *exact = pc_language(name);
     if (exact) strcpy(pick, exact->code);
@@ -394,6 +430,7 @@ static void err_ShowErrorResult(Ctx *c) {                 /* (Result): the conso
 }
 
 /* ---------------------------------------------------------------- nn::util */
+#ifdef _WIN32
 static HCRYPTPROV crypt_provider(void) {
     static HCRYPTPROV prov;
     static volatile LONG lock;
@@ -402,6 +439,7 @@ static HCRYPTPROV crypt_provider(void) {
     InterlockedExchange(&lock, 0);
     return prov;
 }
+#endif
 /* [sdk] BinaryFileHeader checks (layout in nnsdk.c): signature = first 8 bytes; alignment shift u8 @0xe;
  * byte-order mark i16 @0xc, reversed when it reads 0xFFFE. */
 static void util_BinaryFileHeader_IsSignatureValid(Ctx *c) { RET(rd64(A0) == A1); }
@@ -409,6 +447,7 @@ static void util_BinaryFileHeader_IsAlignmentValid(Ctx *c) { RET((A0 & ~(~0ull <
 static void util_BinaryFileHeader_IsEndianReverse(Ctx *c) { RET(rd16(A0 + 0xc) == 0xfffe); }
 
 /* ---------------------------------------------------------------- nn::crypto (Windows CryptoAPI) */
+#ifdef _WIN32
 static void crypto_Sha1(Ctx *c) {                         /* (void *out, size_t outSize, const void *data, size_t size) */
     HCRYPTHASH h = 0;
     uint8_t digest[20] = {0};
@@ -451,6 +490,66 @@ static void crypto_Md5_GetHash(Ctx *c) {                  /* (this, void *out, s
     memcpy((void *)(uintptr_t)A1, digest, A2 < sizeof digest ? (size_t)A2 : sizeof digest);
 }
 static void crypto_Md5_dtor(Ctx *c) { md5_drop(A0); }
+
+#else
+#ifdef PLAT_MACOS
+typedef CC_MD5_CTX HostMd5;
+#define host_md5_init CC_MD5_Init
+#define host_md5_update CC_MD5_Update
+#define host_md5_final CC_MD5_Final
+#else
+typedef MD5_CTX HostMd5;
+#define host_md5_init MD5_Init
+#define host_md5_update MD5_Update
+#define host_md5_final MD5_Final
+#endif
+
+static void crypto_Sha1(Ctx *c) {
+    uint8_t digest[20];
+#ifdef PLAT_MACOS
+    CC_SHA1((const void *)(uintptr_t)A2, (CC_LONG)A3, digest);
+#else
+    SHA1((const void *)(uintptr_t)A2, (size_t)A3, digest);
+#endif
+    memcpy((void *)(uintptr_t)A0, digest, A1 < sizeof digest ? (size_t)A1 : sizeof digest);
+}
+static struct { uint64_t key; HostMd5 h; } g_md5[64];
+static CRITICAL_SECTION g_md5_lock;
+static HostMd5 *md5_slot(uint64_t key, int create) {
+    for (int i = 0; i < 64; i++) if (g_md5[i].key == key) return &g_md5[i].h;
+    if (create) for (int i = 0; i < 64; i++) if (!g_md5[i].key) {
+        g_md5[i].key = key;
+        return &g_md5[i].h;
+    }
+    return NULL;
+}
+static void crypto_Md5_Initialize(Ctx *c) {
+    EnterCriticalSection(&g_md5_lock);
+    HostMd5 *h = md5_slot(A0, 1);
+    if (h) host_md5_init(h);
+    LeaveCriticalSection(&g_md5_lock);
+    if (!h) fatal(c, "nn::crypto Md5Impl: more than 64 hashes in progress");
+}
+static void crypto_Md5_Update(Ctx *c) {
+    EnterCriticalSection(&g_md5_lock);
+    HostMd5 *h = md5_slot(A0, 0);
+    if (h) host_md5_update(h, (const void *)(uintptr_t)A1, (DWORD)A2);
+    LeaveCriticalSection(&g_md5_lock);
+}
+static void crypto_Md5_GetHash(Ctx *c) {
+    uint8_t digest[16] = {0};
+    EnterCriticalSection(&g_md5_lock);
+    HostMd5 *h = md5_slot(A0, 0);
+    if (h) { HostMd5 copy = *h; host_md5_final(digest, &copy); }
+    LeaveCriticalSection(&g_md5_lock);
+    memcpy((void *)(uintptr_t)A1, digest, A2 < sizeof digest ? (size_t)A2 : sizeof digest);
+}
+static void crypto_Md5_dtor(Ctx *c) {
+    EnterCriticalSection(&g_md5_lock);
+    for (int i = 0; i < 64; i++) if (g_md5[i].key == A0) { g_md5[i].key = 0; break; }
+    LeaveCriticalSection(&g_md5_lock);
+}
+#endif
 
 /* ---------------------------------------------------------------- nn::friends, nn::account: no friends, no network
  * An asynchronous request that has already finished (with a failure): its event is signalled. */
@@ -555,6 +654,15 @@ static void dump_unregistered(void) {
     fclose(f);
 }
 
+#ifndef _WIN32
+static int bad_image_pointer(const void *ptr, int writable) {
+    MEMORY_BASIC_INFORMATION region;
+    if (!VirtualQuery(ptr, &region, sizeof region) || region.State != MEM_COMMIT) return 1;
+    return writable ? !(region.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) : region.Protect == PAGE_NOACCESS;
+}
+#define IsBadWritePtr(ptr, size) bad_image_pointer(ptr, 1)
+#define IsBadReadPtr(ptr, size) bad_image_pointer(ptr, 0)
+#endif
 /* self-test: the image's text is read-only, its data writable (hostrt.c runtime_init). */
 int image_protect_selftest(Ctx *c) {
     int bad = 0, n = 0;

@@ -10,7 +10,11 @@
 #include <stdio.h>
 #include <stdint.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <GL/gl.h>
+#else
+#include "gl_posix.h"                                  /* OpenGL 1.1 types; the OpenGL back end is Windows-only */
+#endif
 #include "mx_translate.h"
 
 typedef struct { uint16_t internal, format, type; uint8_t bpb, bw, bh, kind; } Fmt;   /* kind: 0 colour, 1 depth, 2 stencil, 3 depth+stencil, 4 compressed */

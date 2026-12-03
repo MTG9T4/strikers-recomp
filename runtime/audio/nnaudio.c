@@ -4,7 +4,8 @@
 /* Historical [game]/[sdk] addresses below describe the upstream reference, not
  * Strikers. Guest call targets use generated symbols; SDK 13.3 object ABIs still
  * require validation against the target. */
-/* nn::audio (AudioOut: raw PCM output) on Windows waveOut, and nn::codec::HardwareOpusDecoder.
+/* nn::audio (AudioOut: raw PCM output) on Windows waveOut (macOS / Linux: an SDL3 audio stream behind the same waveOut
+ * calls, see wave_cb), and nn::codec::HardwareOpusDecoder.
  *
  * What the game does (read off its code, addresses are guest addresses):
  *   0x710373ec20  InitializeAudioOutParameter(&p); p.sampleRate (u32 at +0) = 48000; p.channelCount (u16 at +4) = n;
@@ -43,7 +44,8 @@
  *              STRIKERS_AUDIO_MUTE=1        no host device (clock-driven)
  *              STRIKERS_AUDIO_CONCEAL=<ms>  gap concealment's starting low-water mark (default 12; 0 = off, as before)
  *              STRIKERS_AUDIO_TONE=1        add a quiet 440 Hz test tone to the first second (checks the host path)
- *              STRIKERS_OPUS_DLL=<file>     libopus DLL for the Opus decoder (default libopus-0.dll, then MSYS2's)
+ *              STRIKERS_OPUS_DLL=<file>     libopus DLL for the Opus decoder (default libopus-0.dll, then MSYS2's;
+ *                                       macOS / Linux: libopus.0.dylib / libopus.so.0 next to the program, then the system's)
  *
  * HardwareOpusDecoder: the game only imports the constructor; everything else goes through the object's
  * virtual table (0x71039937b8 and following): +0x00 destructor, +0x10 GetWorkBufferSize(sampleRate, channels),
@@ -56,6 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <mmsystem.h>
 #include <objbase.h>
 #include <propkeydef.h>
@@ -68,11 +71,201 @@
 #include <ksmedia.h>
 #include "../gfx/gfx_options.h"
 #pragma comment(lib, "ole32.lib")
+#define WAVE_API "waveOut"
+#define WAVE_OPEN "waveOutOpen"
 /* the four GUIDs used here, defined locally (no INITGUID in this program) */
 static const GUID au_CLSID_MMDeviceEnumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
 static const GUID au_IID_IMMDeviceEnumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
 static const GUID au_IID_IAudioClient = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 static const GUID au_SUBTYPE_PCM = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+#else
+#include <math.h>
+#include <SDL3/SDL.h>
+#include "host_cpu.h"
+#include "hostrt.h"
+#include "../gfx/gfx_options.h"
+/* macOS / Linux: the part of waveOut this file uses, on an SDL3 audio stream, so that everything below (header queue,
+ * play position, done flags, the wake event, clock-driven mute sink, gap concealment, fill credit) runs unchanged.
+ * The model kept from waveOut: headers are written in order and played in order; a header is marked WHDR_DONE once it
+ * has been played; the position counts frames played since the open or the last reset, and stops when the device has
+ * nothing (a dry device plays silence that is not counted); every finished header sets the wake event (CALLBACK_EVENT).
+ * How: SDL's device thread calls wave_cb once per device period (SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES 512 = 10.7 ms, about
+ * the Windows engine period the concealment's 12 ms low-water mark was tuned for) asking for that many frames; wave_cb copies
+ * them from the queued headers (less when the queue runs out: SDL plays silence for the rest). SDL does not say what the
+ * device has played, so the position runs on the clock from the first period after a start, capped at what was handed to
+ * SDL (so it stops when the device runs dry, like waveOut's); it starts half a period after the first request and is
+ * pulled by one frame per period to stay between a quarter of a period and four periods behind what was handed before
+ * the current request: the device's
+ * clock drift is followed while every step stays far below what conceal_check would take as a late fill (the play
+ * position falling 4 ms behind the clock). Callback timing is bursty (CoreAudio primes several buffers at a start), so a
+ * position taken from the callbacks themselves would jump. A header is done once the position has passed its end
+ * (checked at each period and at each waveOutGetPosition). Lock order: SDL's stream lock (held around wave_cb), then WaveDev.m; so nothing calls SDL
+ * while holding WaveDev.m. 5.1 needs no channel mask: SDL's 6-channel order is FL FR FC LFE BL BR, the game's own; SDL
+ * mixes down when the device has fewer channels. */
+#define WAVE_API "SDL3 audio"
+#define WAVE_OPEN "the SDL3 audio device open"
+#define MMSYSERR_NOERROR 0u
+#define MMSYSERR_ERROR 1u
+#define TIME_SAMPLES 2u
+#define WHDR_DONE 1u
+#define WAVE_MAPPER ((UINT)-1)
+#define CALLBACK_EVENT 0x50000u
+typedef UINT MMRESULT;
+typedef struct { UINT wType; union { unsigned long long sample; } u; } MMTIME;   /* 64-bit: no wrap after 24 h at 48 kHz */
+typedef struct WaveHdr {
+    LPSTR lpData; DWORD dwBufferLength;
+    volatile DWORD dwFlags;                           /* read without the lock by collect_finished, as on Windows */
+    struct WaveHdr *next; DWORD off;                  /* queue link; bytes handed to SDL so far */
+    unsigned long long end;                           /* the device frame count at the end of this header */
+} WAVEHDR;
+typedef struct WaveDev {
+    SDL_AudioStream *st;
+    pthread_mutex_t m;
+    HANDLE wake;
+    unsigned bpf, rate, period;                       /* bytes per frame; Hz; the largest request seen, frames */
+    WAVEHDR *head, *cur, *tail;                       /* head..: not yet done; cur..: not yet handed over */
+    unsigned long long written, handed;               /* frames written by waveOutWrite / handed to SDL since the reset */
+    long long p0;                                     /* the clock-driven position: p0 frames at time t0 (plat_now_ns) */
+    uint64_t t0;
+    int running;                                      /* anchored: a period has come since the start / the device ran dry */
+    int paused, starved;
+    unsigned long long shown;                         /* the last position returned: it never goes back (but at a reset) */
+} WaveDev, *HWAVEOUT;
+
+static long long wave_raw(WaveDev *d, uint64_t now) { return d->p0 + (long long)(now - d->t0) * (long long)d->rate / 1000000000ll; }
+static unsigned long long wave_pos_locked(WaveDev *d) {
+    if (d->paused || !d->running) return d->shown;
+    long long p = wave_raw(d, plat_now_ns());
+    if (p > (long long)d->handed) p = (long long)d->handed;     /* the device ran dry: the position stops */
+    if (p > (long long)d->shown) d->shown = (unsigned long long)p;
+    return d->shown;
+}
+static int wave_done_locked(WaveDev *d, unsigned long long pos) {   /* headers the position has passed: done */
+    int done = 0;
+    while (d->head && d->head != d->cur && d->head->end <= pos) {
+        WAVEHDR *h = d->head;
+        d->head = h->next;
+        if (!d->head) d->tail = NULL;
+        h->next = NULL;
+        h->dwFlags |= WHDR_DONE;
+        done = 1;
+    }
+    return done;
+}
+static void SDLCALL wave_cb(void *ud, SDL_AudioStream *st, int want, int total) {
+    WaveDev *d = ud;
+    (void)total;
+    if (want <= 0) return;
+    pthread_mutex_lock(&d->m);
+    if (d->paused) { pthread_mutex_unlock(&d->m); return; }
+    uint64_t now = plat_now_ns();
+    if ((unsigned)want / d->bpf > d->period) d->period = (unsigned)want / d->bpf;
+    if (!d->running || d->starved) {                  /* (re)start: what is handed now plays after the device's period */
+        d->p0 = (long long)wave_pos_locked(d); d->t0 = now + (uint64_t)d->period * 500000000ull / d->rate; d->running = 1;
+    } else {                                          /* drift: one frame per period, keeping 1/4 to 4 periods between */
+        long long err = (long long)d->handed - wave_raw(d, now);    /* what was handed before this period and the clock */
+        if (err < (long long)d->period / 4) d->p0--;
+        else if (err > 4ll * d->period) d->p0++;
+    }
+    int done = wave_done_locked(d, wave_pos_locked(d));
+    unsigned need = (unsigned)want / d->bpf * d->bpf, given = 0;
+    while (need && d->cur) {
+        WAVEHDR *h = d->cur;
+        unsigned n = h->dwBufferLength - h->off;
+        if (n > need) n = need;
+        if (n) SDL_PutAudioStreamData(st, h->lpData + h->off, (int)n);
+        h->off += n; need -= n; given += n;
+        if (h->off >= h->dwBufferLength) d->cur = h->next;
+    }
+    d->starved = need != 0;                           /* the device plays silence for the rest: re-anchor when data is back */
+    d->handed += given / d->bpf;
+    pthread_mutex_unlock(&d->m);
+    if (done && d->wake) SetEvent(d->wake);
+}
+static MMRESULT wave_open(HWAVEOUT *out, unsigned rate, unsigned ch, HANDLE wake) {
+    *out = NULL;
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { printf("nn::audio: SDL audio: %s\n", SDL_GetError()); return MMSYSERR_ERROR; }
+    /* 512 frames (10.7 ms): CoreAudio runs 512-frame I/O cycles and, asked for 480, still calls back every 512 frames' time
+     * but takes 480, so the stream would starve 32 frames each period (measured: 45 kHz of requests at 48 kHz). The
+     * environment's SDL_AUDIO_DEVICE_SAMPLE_FRAMES wins. */
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512", SDL_HINT_DEFAULT);
+    WaveDev *d = calloc(1, sizeof *d);
+    if (!d) return MMSYSERR_ERROR;
+    pthread_mutex_init(&d->m, NULL);
+    d->wake = wake; d->bpf = ch * 2u; d->rate = rate; d->paused = 1;
+    SDL_AudioSpec spec = {SDL_AUDIO_S16LE, (int)ch, (int)rate};
+    d->st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, wave_cb, d);   /* opens paused */
+    if (!d->st) { printf("nn::audio: SDL_OpenAudioDeviceStream: %s\n", SDL_GetError()); pthread_mutex_destroy(&d->m); free(d); return MMSYSERR_ERROR; }
+    SDL_AudioSpec dev; int frames = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(d->st), &dev, &frames))
+        printf("nn::audio: SDL output \"%s\" (%s): device %d Hz, %d channels, %d-frame periods\n", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(d->st)) ?
+               SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(d->st)) : "?", SDL_GetCurrentAudioDriver(), dev.freq, dev.channels, frames);
+    *out = d;
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT waveOutPrepareHeader(HWAVEOUT w, WAVEHDR *h, UINT n) { (void)w; (void)n; h->dwFlags &= ~WHDR_DONE; h->next = NULL; h->off = 0; return MMSYSERR_NOERROR; }
+static MMRESULT waveOutUnprepareHeader(HWAVEOUT w, WAVEHDR *h, UINT n) { (void)w; (void)h; (void)n; return MMSYSERR_NOERROR; }
+static MMRESULT waveOutWrite(HWAVEOUT d, WAVEHDR *h, UINT n) {
+    (void)n;
+    if (!h->lpData || h->dwBufferLength < d->bpf) return MMSYSERR_ERROR;
+    pthread_mutex_lock(&d->m);
+    h->next = NULL; h->off = 0; h->dwFlags &= ~WHDR_DONE;
+    d->written += h->dwBufferLength / d->bpf;
+    h->end = d->written;
+    if (d->tail) d->tail->next = h; else d->head = h;
+    d->tail = h;
+    if (!d->cur) d->cur = h;
+    pthread_mutex_unlock(&d->m);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT waveOutGetPosition(HWAVEOUT d, MMTIME *mt, UINT n) {
+    (void)n;
+    pthread_mutex_lock(&d->m);
+    mt->wType = TIME_SAMPLES;
+    mt->u.sample = wave_pos_locked(d);
+    int done = wave_done_locked(d, mt->u.sample);     /* between periods too: the 2 ms audio thread sees them sooner */
+    pthread_mutex_unlock(&d->m);
+    if (done && d->wake) SetEvent(d->wake);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT waveOutPause(HWAVEOUT d) {
+    pthread_mutex_lock(&d->m);
+    wave_pos_locked(d);                               /* d->shown: the position holds here until the next start */
+    d->paused = 1; d->running = 0;
+    pthread_mutex_unlock(&d->m);
+    SDL_PauseAudioStreamDevice(d->st);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT waveOutRestart(HWAVEOUT d) {
+    pthread_mutex_lock(&d->m);
+    d->paused = 0;                                    /* the position moves again from the first period (wave_cb) */
+    pthread_mutex_unlock(&d->m);
+    SDL_ResumeAudioStreamDevice(d->st);
+    return MMSYSERR_NOERROR;
+}
+/* Every queued header done, nothing left to play, the position back to 0 (waveOut's reset; the device keeps its state). */
+static MMRESULT waveOutReset(HWAVEOUT d) {
+    pthread_mutex_lock(&d->m);
+    for (WAVEHDR *h = d->head, *nx; h; h = nx) { nx = h->next; h->next = NULL; h->dwFlags |= WHDR_DONE; }
+    d->head = d->cur = d->tail = NULL;
+    d->written = d->handed = d->shown = 0;
+    d->running = d->starved = 0;
+    pthread_mutex_unlock(&d->m);
+    SDL_ClearAudioStream(d->st);
+    if (d->wake) SetEvent(d->wake);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT waveOutSetVolume(HWAVEOUT d, DWORD level) {      /* low word left, high word right: the same here */
+    SDL_SetAudioStreamGain(d->st, (float)(level & 0xffff) / 65535.0f);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT waveOutClose(HWAVEOUT d) {
+    SDL_DestroyAudioStream(d->st);                    /* closes the device; no callback runs after it returns */
+    pthread_mutex_destroy(&d->m);
+    free(d);
+    return MMSYSERR_NOERROR;
+}
+#endif
 
 #define A0 (c->x[0])
 #define A1 (c->x[1])
@@ -124,6 +317,15 @@ static int surround_on(void) {
     int mode = e && atoi(e) == 6 ? 1 : e && atoi(e) == 2 ? 0 : gfx_options()->speakers;
     if (mode >= 0) { on = mode; return on; }
     on = 0;
+#ifndef _WIN32
+    /* the default playback device's own channel count, as SDL reports it (CoreAudio, PipeWire/PulseAudio, ALSA) */
+    SDL_AudioSpec spec; int frames = 0;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) && SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &frames)) {
+        on = spec.channels >= 6;
+        printf("nn::audio: the default output has %d channels: %s\n", spec.channels, on ? "5.1 surround" : "stereo");
+    }
+    return on;
+#else
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL; IAudioClient *ac = NULL; WAVEFORMATEX *mix = NULL;
     if (SUCCEEDED(CoCreateInstance(&au_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &au_IID_IMMDeviceEnumerator, (void **)&en)) &&
@@ -137,6 +339,7 @@ static int surround_on(void) {
     if (ac) IAudioClient_Release(ac); if (dev) IMMDevice_Release(dev); if (en) IMMDeviceEnumerator_Release(en);
     if (SUCCEEDED(co)) CoUninitialize();
     return on;
+#endif
 }
 static HWAVEOUT g_wave;
 static HANDLE g_wake;
@@ -537,6 +740,20 @@ DWORD os_mutex_owner(uint64_t key);
 long long nvn_front_frame_next(void);
 static char g_producer_name[64];
 static Ctx *volatile g_producer_ctx;
+static int g_stall_ms;                                         /* STRIKERS_AUDIO_STALL (Windows only) */
+static unsigned long long g_stalls, g_stall_dry;
+#ifndef _WIN32
+static void producer_note(void) {                              /* g_lock held: the thread that appends changed (first append) */
+    const char *name = guest_thread_name_of(GetCurrentThreadId());
+    g_producer_tid = GetCurrentThreadId();
+    snprintf(g_producer_name, sizeof g_producer_name, "%s", name ? name : "a host thread");
+    g_producer_ctx = NULL; (void)g_producer;                   /* only the Windows stall sampler reads them */
+    int policy = 0; struct sched_param sp; memset(&sp, 0, sizeof sp);
+    pthread_getschedparam(pthread_self(), &policy, &sp);
+    printf("nn::audio: buffers are appended by %s [%lu]: scheduling policy %d, priority %d\n", g_producer_name, (unsigned long)g_producer_tid, policy, sp.sched_priority);
+    stall_start();
+}
+#else
 static void producer_note(void) {                              /* g_lock held: the thread that appends changed (first append) */
     const char *name = guest_thread_name_of(GetCurrentThreadId());
     GROUP_AFFINITY ga;
@@ -575,16 +792,23 @@ static void producer_note(void) {                              /* g_lock held: t
     }
     stall_start();
 }
+#endif
 
 /* STRIKERS_AUDIO_STALL=<ms> (diagnostic, off by default): a time-critical thread samples the producer every millisecond while
  * it is late (no append for more than 1.5 buffer periods) and prints every late stretch of at least <ms>: where the producer
  * was (lifted code or which import; running or not on a CPU, by its cycle counter; the owner of a mutex it waits for), how
- * busy its own processor and the whole machine were, and whether the device ran dry. */
+ * busy its own processor and the whole machine were, and whether the device ran dry.
+ * Windows only: it reads the kernel's thread and processor tables (NtQuerySystemInformation) and thread cycle counters. */
+#ifndef _WIN32
+static void stall_start(void) {
+    static int said;
+    const char *e = getenv("STRIKERS_AUDIO_STALL");
+    if (!said && e && atoi(e) > 0) { said = 1; printf("nn::audio: STRIKERS_AUDIO_STALL is Windows only: ignored\n"); }
+}
+#else
 typedef struct { char key[176]; double ms; } StallBucket;
-static int g_stall_ms;
 static ULONG64 g_cyc0[256];
 static double g_tsc_per_ms;                                    /* QueryThreadCycleTime counts time-stamp counter cycles */
-static unsigned long long g_stalls, g_stall_dry;
 typedef struct { LARGE_INTEGER idle, kernel, user, dpc, irq; ULONG irqs; } CpuPerf;     /* SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION */
 typedef LONG (WINAPI *NtQsi)(int, void *, ULONG, ULONG *);
 static NtQsi g_ntqsi;
@@ -766,6 +990,7 @@ static void stall_start(void) {
     CloseHandle(CreateThread(NULL, 0, stall_thread, NULL, 0, NULL));
     printf("nn::audio: STRIKERS_AUDIO_STALL=%d: appends more than %d ms apart are explained in the log\n", g_stall_ms, g_stall_ms);
 }
+#endif
 
 /* One wake of the audio thread (waveOut's done event, or every 2 ms): finished headers, then a fill if the device has
  * nothing left. g_lock held. Returns the number of headers that finished. */
@@ -849,6 +1074,9 @@ static void audio_OpenDefaultAudioOut(Ctx *c) {       /* (AudioOut *, nn::os::Sy
     if (g_event) os_init_event(g_event, 1);
     g_wave = NULL;
     if (!getenv("STRIKERS_AUDIO_MUTE")) {
+#ifndef _WIN32
+        MMRESULT r = wave_open(&g_wave, (unsigned)g_rate, (unsigned)g_out_ch, g_wake);   /* SDL3, see wave_cb */
+#else
         WAVEFORMATEXTENSIBLE x;
         WAVEFORMATEX f;
         memset(&f, 0, sizeof f);
@@ -864,21 +1092,22 @@ static void audio_OpenDefaultAudioOut(Ctx *c) {       /* (AudioOut *, nn::os::Sy
             x.Samples.wValidBitsPerSample = 16; x.dwChannelMask = KSAUDIO_SPEAKER_5POINT1; x.SubFormat = au_SUBTYPE_PCM;
         }
         MMRESULT r = waveOutOpen(&g_wave, WAVE_MAPPER, g_out_ch == 6 ? &x.Format : &f, (DWORD_PTR)g_wake, 0, CALLBACK_EVENT);
+#endif
         if (r == MMSYSERR_NOERROR) g_wave_seen = 1;
-        if (r != MMSYSERR_NOERROR) { g_wave = NULL; printf("nn::audio: waveOutOpen failed (%u): no sound, buffers are released by the clock\n", (unsigned)r); }
+        if (r != MMSYSERR_NOERROR) { g_wave = NULL; printf("nn::audio: " WAVE_OPEN " failed (%u): no sound, buffers are released by the clock\n", (unsigned)r); }
         else {
             waveOutPause(g_wave);                     /* nothing plays before StartAudioOut */
             /* Test copies are silent: only the copies a person plays (strikers_native.exe, strikers_user.exe) are audible,
              * like the window rule in display.c. The device stays open, so timing is the same as with sound.
              * STRIKERS_VOLUME=<0..100> overrides either way. */
+            const char *vol = getenv("STRIKERS_VOLUME");
+#ifdef _WIN32
             char exe[MAX_PATH] = "";
             GetModuleFileNameA(NULL, exe, sizeof exe);
-            const char *base = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe, *vol = getenv("STRIKERS_VOLUME");
-#ifdef _WIN32
+            const char *base = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe;
             int person = !_stricmp(base, "strikers_native.exe") || !_stricmp(base, "strikers_user.exe");
 #else
-            if (strrchr(base, '/')) base = strrchr(base, '/') + 1;
-            int person = !strcmp(base, "strikers_native") || !strcmp(base, "strikers_user");      /* Linux build: no ".exe" */
+            int person = plat_player_executable();
 #endif
             int percent = vol ? atoi(vol) : person ? 100 : 0;
             if (percent < 0) percent = 0;
@@ -911,7 +1140,7 @@ static void audio_OpenDefaultAudioOut(Ctx *c) {       /* (AudioOut *, nn::os::Sy
     g_open = 1;
     LeaveCriticalSection(&g_lock);
     printf("nn::audio: OpenDefaultAudioOut: game asks %u Hz, %u channels -> %d Hz, %d channels, 16-bit, %s\n",
-           want_rate, want_channels, g_rate, g_channels, g_wave ? "waveOut device open" : "no host device");
+           want_rate, want_channels, g_rate, g_channels, g_wave ? WAVE_API " device open" : "no host device");
     RET(0);
 }
 
@@ -1156,7 +1385,25 @@ static DWORD WINAPI device_watch_thread(void *arg) {
     return 0;
 }
 #else
-static DWORD WINAPI device_watch_thread(void *arg) { (void)arg; (void)g_device_changes; return 0; }     /* Linux build: device changes are not reported */
+/* macOS / Linux: SDL's playback hotplug events (a device added or removed, or its format changed) signal the event. The
+ * default-device stream of wave_open follows a new default device by itself. SDL calls an event watch on the thread that
+ * pushes the event (its audio hotplug thread), so nothing has to pump events for this. */
+static bool SDLCALL device_watch(void *ud, SDL_Event *e) {
+    (void)ud;
+    if ((e->type == SDL_EVENT_AUDIO_DEVICE_ADDED || e->type == SDL_EVENT_AUDIO_DEVICE_REMOVED || e->type == SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED) &&
+        !e->adevice.recording) {
+        InterlockedIncrement(&g_device_changes);
+        printf("nn::audio: an output device changed (SDL event 0x%x): device notification signalled\n", (unsigned)e->type);
+        if (g_device_event) os_signal_event(g_device_event);
+    }
+    return true;
+}
+static DWORD WINAPI device_watch_thread(void *arg) {
+    (void)arg;
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO) || !SDL_AddEventWatch(device_watch, NULL))
+        printf("nn::audio: SDL device events are not available (%s): output device changes are not reported\n", SDL_GetError());
+    return 0;
+}
 #endif
 #define AUDIO_DEVICE_NOTIFICATION_ALREADY_ACQUIRED 0x499u
 static void audio_AcquireAudioDeviceNotificationForOutput(Ctx *c) {   /* (nn::os::SystemEvent *) -> Result */
@@ -1205,9 +1452,6 @@ static void opus_load(void) {
     const char *env = getenv("STRIKERS_OPUS_DLL");
 #ifdef _WIN32
     const char *const tries[] = { env, "libopus-0.dll", "opus.dll" };
-#else
-    const char *const tries[] = { env, "libopus-0.dll" };      /* plat_posix.c maps it to libopus.so.0 */
-#endif
     const char *used = NULL;
     for (unsigned i = 0; i < sizeof tries / sizeof tries[0] && !g_opus_dll; i++) {
         if (!tries[i]) continue;
@@ -1220,6 +1464,44 @@ static void opus_load(void) {
         p_opus_decode = (int (*)(void *, const unsigned char *, int, int16_t *, int, int))GetProcAddress(g_opus_dll, "opus_decode");
         if (!p_opus_decoder_get_size || !p_opus_decoder_init || !p_opus_decode) g_opus_dll = NULL;
     }
+#else
+    /* dlopen: STRIKERS_OPUS_DLL, then a copy next to the program (a bundle's lib/ or Frameworks/ too), then the loader's
+     * search (DYLD_LIBRARY_PATH / LD_LIBRARY_PATH, the system: Homebrew's, a distribution's libopus.so.0). */
+    char dir[MAX_PATH] = "", paths[8][MAX_PATH + 32];
+    const char *tries[16];
+    unsigned nt = 0;
+    tries[nt++] = env;
+    GetModuleFileNameA(NULL, dir, sizeof dir);
+    if (strrchr(dir, '/')) *strrchr(dir, '/') = 0; else dir[0] = 0;
+#ifdef PLAT_MACOS
+    static const char *const names[] = {"libopus.0.dylib", "libopus.dylib"};
+    static const char *const subs[] = {"", "/lib", "/../Frameworks", "/../lib"};
+#else
+    static const char *const names[] = {"libopus.so.0", "libopus.so"};
+    static const char *const subs[] = {"", "/lib", "/../lib"};
+#endif
+    unsigned np = 0;
+    for (unsigned s = 0; dir[0] && s < sizeof subs / sizeof subs[0]; s++)
+        for (unsigned k = 0; k < 2 && np < 8; k++) { snprintf(paths[np], sizeof paths[np], "%s%s/%s", dir, subs[s], names[k]); tries[nt++] = paths[np++]; }
+    tries[nt++] = names[0];
+    tries[nt++] = names[1];
+#ifdef PLAT_MACOS
+    tries[nt++] = "/opt/homebrew/lib/libopus.0.dylib";        /* Homebrew (Apple Silicon, then Intel); dlopen's default */
+    tries[nt++] = "/usr/local/lib/libopus.0.dylib";           /* search does not include either */
+#endif
+    const char *used = NULL;
+    for (unsigned i = 0; i < nt && !g_opus_dll; i++) {
+        if (!tries[i] || !*tries[i]) continue;
+        g_opus_dll = dlopen(tries[i], RTLD_NOW | RTLD_LOCAL);
+        used = tries[i];
+    }
+    if (g_opus_dll) {
+        p_opus_decoder_get_size = (int (*)(int))dlsym(g_opus_dll, "opus_decoder_get_size");
+        p_opus_decoder_init = (int (*)(void *, int, int))dlsym(g_opus_dll, "opus_decoder_init");
+        p_opus_decode = (int (*)(void *, const unsigned char *, int, int16_t *, int, int))dlsym(g_opus_dll, "opus_decode");
+        if (!p_opus_decoder_get_size || !p_opus_decoder_init || !p_opus_decode) { dlclose(g_opus_dll); g_opus_dll = NULL; }
+    }
+#endif
     printf("nn::codec: libopus %s%s\n", g_opus_dll ? "loaded from " : "NOT FOUND: Opus streams will be silent (set STRIKERS_OPUS_DLL)", g_opus_dll ? used : "");
 }
 

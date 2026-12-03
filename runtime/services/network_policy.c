@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "plat.h"
+#include "svc_posix.h"   /* POSIX: INIT_ONCE, GetPrivateProfileStringA, strtok_s */
 #include "network_policy.h"
 #include "zt_transport.h"
 #include "group_client.h"

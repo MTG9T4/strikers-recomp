@@ -15,6 +15,7 @@
  * The report is repeated after 4x the time (5 s, 20 s, 80 s, ...), at most 6 times a run; a line says when frames come back.
  * It only reads: nothing is unblocked or killed. Threads are suspended one at a time for the few microseconds of the unwind;
  * nothing is printed or allocated while one is suspended. */
+#ifdef _WIN32
 #include <tlhelp32.h>
 const char *guest_thread_name_of(DWORD tid);       /* os_threads.c */
 int display_menu_held(void);                       /* display.c */
@@ -427,3 +428,53 @@ static void wd_stop(void) {
     g_wd_quit = 1;
     if (g_wd_thread) { WaitForSingleObject(g_wd_thread, 3000); CloseHandle(g_wd_thread); g_wd_thread = NULL; }
 }
+
+#else
+static HANDLE g_wd_thread;
+static volatile LONG g_wd_quit;
+static double g_wd_limit;
+
+static void wd_dump(double stall_s, LONG64 tries_since) {
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    printf("nvn_vk_watchdog: %.1f s without a frame, %lld new present attempts, render position %ld\n",
+           stall_s, (long long)tries_since, (long)g_wd_where);
+    for (int i = 0; i < 64; i++) {
+        WdWait w = g_wd_wait[i];
+        if (w.tid) printf("  thread %lu waiting in %s:%d for %.1f s\n", (unsigned long)w.tid,
+                          w.fn ? w.fn : "?", w.line, (double)(tk() - w.since) / frequency.QuadPart);
+    }
+    fflush(stdout);
+}
+static DWORD WINAPI wd_posix(void *unused) {
+    (void)unused;
+    host_thread_name("vk watchdog");
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    LONG64 last = tk(), tries = InterlockedCompareExchange64(&g_wd_try, 0, 0);
+    double limit = g_wd_limit;
+    while (!InterlockedCompareExchange(&g_wd_quit, 0, 0)) {
+        Sleep(500);
+        LONG64 beat = InterlockedCompareExchange64(&g_wd_beat, 0, 0);
+        if (beat > last) { last = beat; tries = InterlockedCompareExchange64(&g_wd_try, 0, 0); limit = g_wd_limit; }
+        double elapsed = (double)(tk() - last) / frequency.QuadPart;
+        if (elapsed >= limit) {
+            wd_dump(elapsed, InterlockedCompareExchange64(&g_wd_try, 0, 0) - tries);
+            limit *= 4;
+        }
+    }
+    return 0;
+}
+static void wd_start(void) {
+    const char *value = getenv("STRIKERS_VK_WATCHDOG");
+    g_wd_limit = value ? atof(value) : 5.0;
+    if (g_wd_limit > 0) g_wd_thread = CreateThread(NULL, 0, wd_posix, NULL, 0, NULL);
+}
+static void wd_stop(void) {
+    if (!g_wd_thread) return;
+    InterlockedExchange(&g_wd_quit, 1);
+    WaitForSingleObject(g_wd_thread, INFINITE);
+    CloseHandle(g_wd_thread);
+    g_wd_thread = NULL;
+}
+#endif

@@ -4,12 +4,23 @@
  * loaded. Each connection has a fresh store containing only our configured CA,
  * mandatory chain/date/EKU/hostname verification and an already checked socket.
  */
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincrypt.h>
+#pragma comment(lib,"crypt32.lib")
+#else
+/* macOS and Linux: the same OpenSSL 3 calls, from the libssl the configuration names (an absolute path, e.g.
+ * /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib or /usr/lib/x86_64-linux-gnu/libssl.so.3) and the libcrypto beside it.
+ * The CA file is DER or PEM, read here in place of CryptoAPI's parser; OpenSSL's d2i_X509 checks it. */
+#include "net_compat.h"
+#include <dlfcn.h>
+typedef struct {const BYTE *pbCertEncoded;DWORD cbCertEncoded;BYTE der[16384];} SslCaCert;
+typedef const SslCaCert *PCCERT_CONTEXT;
+static void CertFreeCertificateContext(PCCERT_CONTEXT c) {free((void *)c);}
+#endif
 #include <string.h>
 #include <limits.h>
-#pragma comment(lib,"crypt32.lib")
 #define SSL_LOCAL_TLS_ERROR 0xc87bu
 extern uintptr_t strikers_online_socket_duplicate(int fd);
 extern int strikers_online_socket_close(int fd);
@@ -50,6 +61,18 @@ static INIT_ONCE TlsOnce=INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK tls_load(PINIT_ONCE once,PVOID p,PVOID *ctx) {
     (void)once;(void)p;(void)ctx;
     const char *path=strikers_online_config()->openssl_file;
+#ifndef _WIN32
+    /* Never load from a library search path: an absolute path only, and libcrypto from the same folder */
+    if(path[0]!='/'||strlen(path)>=1000)return TRUE;
+    char crypto[1024];snprintf(crypto,sizeof crypto,"%s",path);
+    char *file=strrchr(crypto,'/')+1,*ssl=strstr(file,"libssl");
+    if(!ssl)return TRUE;
+    {char rest[1024];snprintf(rest,sizeof rest,"%s",ssl+6);snprintf(ssl,sizeof crypto-(size_t)(ssl-crypto),"libcrypto%s",rest);}
+    TlsApi.crypto_dll=dlopen(crypto,RTLD_NOW|RTLD_LOCAL);
+    TlsApi.ssl_dll=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+    if(!TlsApi.crypto_dll||!TlsApi.ssl_dll){printf("[online-tls] explicit OpenSSL library unavailable (%s)\n",dlerror());return TRUE;}
+#define GetProcAddress(module,name) dlsym((module),(name))
+#else
     /* Never load from a working-directory search, PATH or a UNC share. */
     if(strlen(path)<4||path[1]!=':'||(path[2]!='/'&&path[2]!='\\'))return TRUE;
     char drive[4]={path[0],':','\\',0};if(GetDriveTypeA(drive)==DRIVE_REMOTE)return TRUE;
@@ -59,6 +82,7 @@ static BOOL CALLBACK tls_load(PINIT_ONCE once,PVOID p,PVOID *ctx) {
     TlsApi.crypto_dll=LoadLibraryExA(crypto,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     TlsApi.ssl_dll=LoadLibraryExA(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!TlsApi.crypto_dll||!TlsApi.ssl_dll){printf("[online-tls] explicit OpenSSL library unavailable\n");return TRUE;}
+#endif
 #define TLS_PROC(module,name) do {TlsApi.name=(void *)GetProcAddress(TlsApi.module,#name);if(!TlsApi.name)return TRUE;} while(0)
     TLS_PROC(ssl_dll,TLS_client_method);TLS_PROC(ssl_dll,SSL_CTX_new);TLS_PROC(ssl_dll,SSL_CTX_free);
     TLS_PROC(ssl_dll,SSL_CTX_set_verify);TLS_PROC(ssl_dll,SSL_CTX_ctrl);TLS_PROC(ssl_dll,SSL_CTX_get_cert_store);
@@ -69,6 +93,9 @@ static BOOL CALLBACK tls_load(PINIT_ONCE once,PVOID p,PVOID *ctx) {
     TLS_PROC(crypto_dll,d2i_X509);TLS_PROC(crypto_dll,X509_free);TLS_PROC(crypto_dll,X509_STORE_add_cert);
     TLS_PROC(ssl_dll,OPENSSL_init_ssl);
 #undef TLS_PROC
+#ifndef _WIN32
+#undef GetProcAddress
+#endif
     /* Audit 05: initialise OpenSSL without its configuration file (OPENSSL_INIT_NO_LOAD_CONFIG = 0x80) before any other
      * call. Otherwise the first call loads openssl.cnf from OPENSSL_CONF or the build's OPENSSLDIR, which can load provider
      * and engine modules (code from another path into this process) and set system_default cipher and protocol policy
@@ -92,6 +119,30 @@ static void tls_wait(LocalTls *t,int error) {
     WSAPOLLFD p;p.fd=t->socket;p.events=error==3?POLLWRNORM:POLLRDNORM;p.revents=0;
     if(WSAPoll(&p,1,50)<0)Sleep(1);
 }
+#ifndef _WIN32
+/* PEM's base64 body -> DER; 0 on anything but clean base64 between the BEGIN and END lines */
+static DWORD tls_pem(const uint8_t *in,size_t n,uint8_t *out,size_t cap) {
+    const uint8_t *p=memchr(in,'\n',n),*end=in+n;if(!p)return 0;p++;
+    uint32_t acc=0;int bits=0;size_t used=0;
+    for(;p<end&&*p!='-';p++) {
+        int v=*p>='A'&&*p<='Z'?*p-'A':*p>='a'&&*p<='z'?*p-'a'+26:*p>='0'&&*p<='9'?*p-'0'+52:*p=='+'?62:*p=='/'?63:-1;
+        if(v<0){if(*p=='='||*p=='\r'||*p=='\n'||*p==' '||*p=='\t')continue;return 0;}
+        acc=acc<<6|(uint32_t)v;bits+=6;
+        if(bits>=8){bits-=8;if(used==cap)return 0;out[used++]=(uint8_t)(acc>>bits);}
+    }
+    return p<end?(DWORD)used:0;
+}
+static PCCERT_CONTEXT tls_ca(void) {
+    FILE *f=fopen(strikers_online_config()->ca_file,"rb");if(!f)return NULL;
+    uint8_t buf[16384];size_t n=fread(buf,1,sizeof buf,f);int extra=fgetc(f);fclose(f);
+    if(!n||extra!=EOF||n==sizeof buf)return NULL;
+    SslCaCert *ca=calloc(1,sizeof *ca);if(!ca)return NULL;
+    if(n>10&&!memcmp(buf,"-----BEGIN",10))ca->cbCertEncoded=tls_pem(buf,n,ca->der,sizeof ca->der);
+    else if(buf[0]==0x30){memcpy(ca->der,buf,n);ca->cbCertEncoded=(DWORD)n;}   /* a DER SEQUENCE; d2i_X509 checks the rest */
+    if(!ca->cbCertEncoded||ca->der[0]!=0x30){free(ca);return NULL;}
+    ca->pbCertEncoded=ca->der;return ca;
+}
+#else
 static PCCERT_CONTEXT tls_ca(void) {
     FILE *f=fopen(strikers_online_config()->ca_file,"rb");if(!f)return NULL;
     uint8_t buf[16384];size_t n=fread(buf,1,sizeof buf,f);int extra=fgetc(f);fclose(f);
@@ -104,6 +155,7 @@ static PCCERT_CONTEXT tls_ca(void) {
     }
     return ca;
 }
+#endif
 static int tls_handshake(LocalTls *t) {
     if(t&&t->verified)return 1;
     if(!t||t->socket==INVALID_SOCKET||t->ssl||!strikers_online_hostname(t->hostname))return 0;

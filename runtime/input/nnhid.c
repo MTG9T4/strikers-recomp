@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "plat.h"
+#ifndef _WIN32
+#include "gfx_posix.h"
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 #include "nnpad.h"

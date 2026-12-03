@@ -34,7 +34,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <GL/gl.h>
+#else
+#include "gl_posix.h"                                  /* OpenGL 1.1 types; the OpenGL back end is Windows-only */
+#endif
 #include "nvn_misc.h"
 
 /* AArch64 conversions used by the encoder */

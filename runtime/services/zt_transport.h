@@ -17,6 +17,8 @@ typedef struct {
     ZtPeerStatus peer[64];
 } ZtStatus;
 int zt_requested(void);
+/* 0 in a macOS / Linux build made without deps/libzt: no ZeroTier groups there (mode = zerotier falls back) */
+int zt_available(void);
 /* Same-network Local Wireless: [Network] mode = lan (or STRIKERS_NETWORK=lan), or mode = zerotier with no group
  * network and no group service set. */
 int zt_lan_mode(void);

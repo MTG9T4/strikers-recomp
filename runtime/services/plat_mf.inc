@@ -52,6 +52,8 @@ const GUID MFVideoFormat_NV12 = FCC_GUID('N', 'V', '1', '2');
 const GUID MFAudioFormat_PCM = NUM_GUID(1);
 const GUID MFAudioFormat_Float = NUM_GUID(3);
 const GUID MFVideoFormat_H264 = FCC_GUID('H', '2', '6', '4');
+const GUID MF_MT_YUV_MATRIX = {0x3e23d450, 0x2c75, 0x4d25, {0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27}};
+const GUID MF_MT_VIDEO_NOMINAL_RANGE = {0xc21b8ee5, 0xb956, 0x4071, {0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11}};
 const GUID MF_MT_INTERLACE_MODE = {0xe2724bb8, 0xe676, 0x4806, {0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}};
 const GUID MFT_FRIENDLY_NAME_Attribute = {0x314ffbae, 0x5b41, 0x4c95, {0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}};
 const GUID IID_IMFTransform = {0xbf94c121, 0x5b05, 0x4e6f, {0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}};
@@ -114,7 +116,7 @@ HRESULT IMFMediaType_GetUINT64(IMFMediaType *t, const GUID *k, UINT64 *v) { MTAt
 
 /* ---- samples and buffers: a sample holds at most one buffer, a buffer one contiguous block */
 struct IMFMediaBuffer { FFMF_HEAD volatile LONG refs; uint8_t *data; DWORD max, len; };
-struct IMFSample { FFMF_HEAD volatile LONG refs; IMFMediaBuffer *b; LONGLONG time; };
+struct IMFSample { FFMF_HEAD volatile LONG refs; IMFMediaBuffer *b; LONGLONG time, duration; };
 HRESULT MFCreateMemoryBuffer(DWORD max, IMFMediaBuffer **out) {
     IMFMediaBuffer *b = calloc(1, sizeof *b);
     if (!b || !(b->data = malloc(max ? max : 1))) { free(b); *out = NULL; return E_OUTOFMEMORY; }
@@ -139,6 +141,8 @@ HRESULT IMFSample_AddBuffer(IMFSample *s, IMFMediaBuffer *b) {
 }
 HRESULT IMFSample_SetSampleTime(IMFSample *s, LONGLONG t) { s->time = t; return S_OK; }
 HRESULT IMFSample_GetSampleTime(IMFSample *s, LONGLONG *t) { *t = s->time; return S_OK; }
+HRESULT IMFSample_SetSampleDuration(IMFSample *s, LONGLONG d) { s->duration = d; return S_OK; }      /* kept, not used here */
+HRESULT IMFSample_GetSampleDuration(IMFSample *s, LONGLONG *d) { *d = s->duration; return S_OK; }
 HRESULT IMFSample_ConvertToContiguousBuffer(IMFSample *s, IMFMediaBuffer **out) {
     if (!s->b) { *out = NULL; return E_FAIL; }
     InterlockedIncrement(&s->b->refs);
@@ -264,9 +268,20 @@ static void stream_reset(RStream *s) {
     if (s->cc) avcodec_flush_buffers(s->cc);
     s->flushed = 0;
 }
+static DWORD reader_stream_index(const IMFSourceReader *r, DWORD stream) {
+    if (stream < (DWORD)r->n) return stream;
+    enum AVMediaType type;
+    if (stream == MF_SOURCE_READER_FIRST_VIDEO_STREAM) type = AVMEDIA_TYPE_VIDEO;
+    else if (stream == MF_SOURCE_READER_FIRST_AUDIO_STREAM) type = AVMEDIA_TYPE_AUDIO;
+    else return (DWORD)r->n;
+    for (int i = 0; i < r->n; i++)
+        if (r->s[i].st->codecpar->codec_type == type) return (DWORD)i;
+    return (DWORD)r->n;
+}
 HRESULT IMFSourceReader_SetStreamSelection(IMFSourceReader *r, DWORD stream, BOOL on) {
     if (stream == MF_SOURCE_READER_ALL_STREAMS) { for (int i = 0; i < r->n; i++) { r->s[i].selected = on; if (!on) q_clear(&r->s[i].q); } return S_OK; }
-    if ((int)stream >= r->n) return MF_E_INVALIDSTREAMNUMBER;
+    stream = reader_stream_index(r, stream);
+    if (stream >= (DWORD)r->n) return MF_E_INVALIDSTREAMNUMBER;
     r->s[stream].selected = on;
     if (!on) q_clear(&r->s[stream].q);
     return S_OK;
@@ -289,7 +304,8 @@ static GUID subtype_of(const AVCodecParameters *p) {
     }
 }
 HRESULT IMFSourceReader_GetNativeMediaType(IMFSourceReader *r, DWORD stream, DWORD index, IMFMediaType **out) {
-    if ((int)stream >= r->n) return MF_E_INVALIDSTREAMNUMBER;
+    stream = reader_stream_index(r, stream);
+    if (stream >= (DWORD)r->n) return MF_E_INVALIDSTREAMNUMBER;
     if (index) return MF_E_NO_MORE_TYPES;
     const AVStream *st = r->s[stream].st;
     const AVCodecParameters *p = st->codecpar;
@@ -301,6 +317,13 @@ HRESULT IMFSourceReader_GetNativeMediaType(IMFSourceReader *r, DWORD stream, DWO
         AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
         IMFMediaType_SetUINT64(t, &MF_MT_FRAME_SIZE, ((UINT64)(UINT32)p->width << 32) | (UINT32)p->height);
         if (fr.num && fr.den) IMFMediaType_SetUINT64(t, &MF_MT_FRAME_RATE, ((UINT64)(UINT32)fr.num << 32) | (UINT32)fr.den);
+        /* the colour matrix and range nnmovie_mf.c hands the game (as Media Foundation's VP9 decoder reports them); left out
+         * when the file does not say: nnmovie_mf.c then takes BT.601, limited range */
+        UINT32 m = p->color_space == AVCOL_SPC_BT709 ? 1 : p->color_space == AVCOL_SPC_BT470BG || p->color_space == AVCOL_SPC_SMPTE170M ? 2 :
+                   p->color_space == AVCOL_SPC_SMPTE240M ? 3 : p->color_space == AVCOL_SPC_BT2020_NCL || p->color_space == AVCOL_SPC_BT2020_CL ? 4 : 0;
+        if (m) IMFMediaType_SetUINT32(t, &MF_MT_YUV_MATRIX, m);                                          /* MFVideoTransferMatrix */
+        if (p->color_range == AVCOL_RANGE_JPEG || p->color_range == AVCOL_RANGE_MPEG)
+            IMFMediaType_SetUINT32(t, &MF_MT_VIDEO_NOMINAL_RANGE, p->color_range == AVCOL_RANGE_JPEG ? 1 : 2);   /* MFNominalRange 0_255 / 16_235 */
     } else if (p->codec_type == AVMEDIA_TYPE_AUDIO) {
         IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
         IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT32)p->sample_rate);
@@ -330,7 +353,8 @@ static int open_decoder(RStream *s) {
 }
 HRESULT IMFSourceReader_SetCurrentMediaType(IMFSourceReader *r, DWORD stream, DWORD *reserved, IMFMediaType *t) {
     (void)reserved;
-    if ((int)stream >= r->n) return MF_E_INVALIDSTREAMNUMBER;
+    stream = reader_stream_index(r, stream);
+    if (stream >= (DWORD)r->n) return MF_E_INVALIDSTREAMNUMBER;
     RStream *s = &r->s[stream];
     GUID major = GUID_NULL, sub = GUID_NULL;
     IMFMediaType_GetGUID(t, &MF_MT_MAJOR_TYPE, &major);
@@ -350,7 +374,8 @@ HRESULT IMFSourceReader_SetCurrentMediaType(IMFSourceReader *r, DWORD stream, DW
     return open_decoder(s) ? S_OK : MF_E_INVALIDMEDIATYPE;
 }
 HRESULT IMFSourceReader_GetCurrentMediaType(IMFSourceReader *r, DWORD stream, IMFMediaType **out) {
-    if ((int)stream >= r->n) return MF_E_INVALIDSTREAMNUMBER;
+    stream = reader_stream_index(r, stream);
+    if (stream >= (DWORD)r->n) return MF_E_INVALIDSTREAMNUMBER;
     RStream *s = &r->s[stream];
     const AVCodecParameters *p = s->st->codecpar;
     IMFMediaType *t;
@@ -420,7 +445,8 @@ static IMFSample *convert_audio(RStream *s, const AVFrame *f) {
 HRESULT IMFSourceReader_ReadSample(IMFSourceReader *r, DWORD stream, DWORD control, DWORD *actual, DWORD *flags, LONGLONG *time, IMFSample **out) {
     (void)control;
     *out = NULL; *flags = 0; if (time) *time = 0;
-    if ((int)stream >= r->n) return MF_E_INVALIDSTREAMNUMBER;
+    stream = reader_stream_index(r, stream);
+    if (stream >= (DWORD)r->n) return MF_E_INVALIDSTREAMNUMBER;
     if (actual) *actual = stream;
     RStream *s = &r->s[stream];
     if (!s->selected) return MF_E_INVALIDREQUEST;

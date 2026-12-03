@@ -13,7 +13,15 @@
 #include <string.h>
 #include <time.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <shlwapi.h>
+#else
+typedef time_t __time64_t;
+#define _time64 time
+#define _mkgmtime64 timegm
+static int _gmtime64_s(struct tm *out, const time_t *t) { return gmtime_r(t, out) ? 0 : EINVAL; }
+static int _localtime64_s(struct tm *out, const time_t *t) { return localtime_r(t, out) ? 0 : EINVAL; }
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 

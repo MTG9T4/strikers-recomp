@@ -65,7 +65,12 @@ DEF_STX(8) DEF_STX(16) DEF_STX(32) DEF_STX(64)
  * the same rule as STXR, on 16 bytes, with one 128-bit compare-and-swap (cmpxchg16b; the target attribute lets the
  * header compile without -mcx16: the 16-byte __sync builtin then still becomes the instruction, not a library call).
  * LDXP / STXP of two W registers are an 8-byte LDXR / STXR (rd64 / stx64). */
-__attribute__((target("cx16"))) static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
+#if defined(__x86_64__) || defined(_M_X64)
+#define RECOMP_CX16 __attribute__((target("cx16")))
+#else
+#define RECOMP_CX16                 /* arm64 hosts (Apple Silicon, Linux aarch64): a 16-byte CAS needs no target flag */
+#endif
+RECOMP_CX16 static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
     if (c->ex_addr != a) { c->ex_addr = ~0ull; stx_diag(c, a, 0, 0, lo, -128); return 1; }
     c->ex_addr = ~0ull;
     unsigned __int128 expected = ((unsigned __int128)c->ex_val2 << 64) | c->ex_val, v = ((unsigned __int128)hi << 64) | lo;

@@ -35,7 +35,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <malloc.h>
+#endif
 #include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
@@ -185,7 +187,7 @@ void cxxrt_print_guest_stack(void) {
     }
 #else
     uintptr_t pcs[600];
-    int n = plat_backtrace(pcs, 600);
+    int n = plat_backtrace((void **)pcs, 600);
     printf("guest call stack (innermost first):\n");
     uint64_t last = 0;
     for (int i = 0, shown = 0; i < n && shown < 48; i++) {

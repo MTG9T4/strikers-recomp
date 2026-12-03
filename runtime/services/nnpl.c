@@ -41,6 +41,25 @@ static const char *const free_files[FONT_TYPES][4] = {
 };
 /* Windows' own, in %WINDIR%\Fonts: Segoe UI, Microsoft YaHei, Microsoft JhengHei, Malgun Gothic */
 static const char *const windows_files[FONT_TYPES] = {"segoeui.ttf", "msyh.ttc", "msyh.ttc", "msjh.ttc", "malgun.ttf", "segoeui.ttf", "segoeui.ttf"};
+#ifndef _WIN32
+/* macOS and Linux: the system's own, TrueType-outline files first (nnfontll.c draws glyf outlines there, not CFF).
+ * macOS always has Arial and Arial Unicode (which covers Chinese and Korean); Linux distributions differ, so a few usual
+ * places of DejaVu, Liberation, Noto and WenQuanYi are tried in turn. */
+#define SANS_LATIN "/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", \
+    "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf", \
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", \
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf"
+#define SANS_CJK "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", \
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", \
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", \
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"
+static const char *const system_files[FONT_TYPES][12] = {
+    {SANS_LATIN, NULL}, {SANS_CJK, NULL}, {SANS_CJK, NULL}, {SANS_CJK, NULL},
+    {"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+     "/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/nanum/NanumGothic.ttf", SANS_CJK, NULL},
+    {SANS_LATIN, NULL}, {SANS_LATIN, NULL},
+};
+#endif
 static struct { void *data; size_t size; int tried; } g_fonts[FONT_TYPES];
 static CRITICAL_SECTION g_lock;
 
@@ -66,18 +85,34 @@ static void load_font(unsigned type) {
         g_fonts[type].tried = 1;
         char path[MAX_PATH] = "";
         const char *dir = getenv("STRIKERS_FONTS"), *from = "the console's (your dump)";
+#ifdef _WIN32
         snprintf(path, sizeof path, "%s\\%s", dir ? dir : "..\\sysdata\\fonts", console_files[type]);
+#else
+        snprintf(path, sizeof path, "%s/%s", dir ? dir : "../sysdata/fonts", console_files[type]);
+#endif
         int ok = read_font(type, path);
         for (int k = 0; !ok && free_files[type][k]; k++) {
+#ifdef _WIN32
             snprintf(path, sizeof path, "..\\..\\deps\\fonts\\%s", free_files[type][k]);
+#else
+            snprintf(path, sizeof path, "../../deps/fonts/%s", free_files[type][k]);
+#endif
             if ((ok = read_font(type, path))) from = "a free font (deps\\fonts)";
         }
+#ifdef _WIN32
         if (!ok) {
             char windir[MAX_PATH] = "C:\\Windows";
             GetWindowsDirectoryA(windir, sizeof windir);
             snprintf(path, sizeof path, "%s\\Fonts\\%s", windir, windows_files[type]);
             if ((ok = read_font(type, path))) from = "Windows' own (no dumped or free font found)";
         }
+#else
+        (void)windows_files;
+        for (int k = 0; !ok && system_files[type][k]; k++) {
+            snprintf(path, sizeof path, "%s", system_files[type][k]);
+            if ((ok = read_font(type, path))) from = "the system's own (no dumped or free font found)";
+        }
+#endif
         printf("nn::pl: shared font %u %s (%s, %zu bytes)%s%s\n", type, ok ? "loaded" : "NOT FOUND", path, g_fonts[type].size,
                ok ? ": " : "", ok ? from : "");
         if (!ok) {

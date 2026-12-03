@@ -4,6 +4,9 @@
  * (runtime.h), as do-nothing stubs. Linking every object of build/obj/main with ONLY this file proves that every
  * f_<addr> the lifted code calls is defined by the lifted code itself; nothing here is the real runtime. */
 #include "runtime.h"
+#ifndef _WIN32
+#define __declspec(x) __attribute__((visibility("default")))      /* macOS / Linux: an exported symbol */
+#endif
 
 void call_indirect(Ctx *c, uint64_t a) { (void)c; (void)a; }
 void host_import(Ctx *c, int sym) { (void)c; (void)sym; }

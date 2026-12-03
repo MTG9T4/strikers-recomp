@@ -9,7 +9,7 @@ state: once by Unicorn, once by the C code recomp.py generates. Final registers,
     python tools/lifter/difftest.py explicit dump-independent merged-family vectors + build + check
     python tools/lifter/difftest.py sample   collect sample words from the listed functions -> samples.json
     python tools/lifter/difftest.py gen      generate difftest_gen.c + tests.json from the samples
-    python tools/lifter/difftest.py build    compile difftest.exe with clang (LLVM_ROOT, default deps/llvm)
+    python tools/lifter/difftest.py build    compile difftest.exe with clang (LLVM_ROOT, default deps/llvm; the system clang on macOS / Linux)
     python tools/lifter/difftest.py check    run difftest.exe and Unicorn, compare; exit code 1 on any failure
     python tools/lifter/difftest.py show <i> registers that differ for one test
     python tools/lifter/difftest.py all      sample + gen + build + check
@@ -41,6 +41,7 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import recomp
+import toolchain as TC
 from difftest_cases import cases as explicit_cases
 
 T = recomp._T                    # tools/target.py: where the modules and the build folder are
@@ -48,7 +49,7 @@ WORK = os.environ.get('DIFFTEST_WORK') or T.build('difftest')
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(recomp._REPO, 'runtime', 'core')
 LLVM = os.environ.get('LLVM_ROOT', os.path.join(recomp._REPO, 'deps', 'llvm'))
-HOST_EXE = os.environ.get('DIFFTEST_EXE') or os.path.join(WORK, 'difftest.exe')
+HOST_EXE = os.environ.get('DIFFTEST_EXE') or os.path.join(WORK, 'difftest' + TC.EXE)
 
 REGION, REGION_SIZE = 0x7200000000, 0x400000
 CODE, DATA = REGION + 0x200000, REGION + 0x300000
@@ -218,7 +219,7 @@ def assemble_explicit():
     vectors = explicit_cases()
     asm = '.text\n' + '\n'.join(ins for _, seq in vectors for ins in seq) + '\n'
     open('explicit.s', 'w').write(asm)
-    clang = os.path.join(LLVM, 'bin', 'clang.exe')
+    clang = TC.clang()
     subprocess.run([clang, '-target', 'aarch64-none-elf', '-march=armv8-a+crc', '-c',
                     'explicit.s', '-o', 'explicit.o'], check=True)
     obj = open('explicit.o', 'rb').read()
@@ -446,9 +447,12 @@ def cmd_gen(explicit_only=False):
 
 
 def cmd_build():
-    clang = os.path.join(LLVM, 'bin', 'clang.exe')
+    clang = TC.clang()
     host = os.path.join(HERE, 'difftest_host.c')
-    cmd = [clang, '-O0', '-w', '-fno-strict-aliasing', '-I', RUNTIME, 'difftest_gen.c', host, '-o', HOST_EXE]
+    # DIFFTEST_OPT (default -O0) tests the lifted code at the game's own level too, e.g. DIFFTEST_OPT=-O2. Off Windows the
+    # flags of build_main.py are added: arm64 clang fuses a*b+c into one rounding by default (-ffp-contract=on).
+    extra = [] if TC.WINDOWS else ['-ffp-contract=off']
+    cmd = [clang, os.environ.get('DIFFTEST_OPT', '-O0'), '-w', '-fno-strict-aliasing'] + extra + ['-I', RUNTIME, 'difftest_gen.c', host, '-o', HOST_EXE]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stdout[-3000:], r.stderr[-3000:])

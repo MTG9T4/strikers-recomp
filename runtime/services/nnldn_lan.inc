@@ -2,9 +2,13 @@
  * See ldn_lan.h for attribution. Included by nnldn.c, not a separate TU.
  * All L fields (except the immutable configuration) are protected by lock.
  * Never invoke socket callbacks with this lock held: send takes S then L. */
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
+#else
+#include "net_compat.h"   /* BSD sockets behind the Winsock names; same wire protocol */
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "network_policy.h"
@@ -12,10 +16,12 @@
 #include "zt_transport.h"
 #include "relay_transport.h"
 #include "net_sim.h"
-#ifndef SIO_UDP_CONNRESET
+#if defined(_WIN32) && !defined(SIO_UDP_CONNRESET)
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR,12)
 #endif
+#ifdef _WIN32
 extern int rand_s(unsigned int *);
+#endif
 extern void os_init_event(uint64_t, int);
 extern void os_signal_event(uint64_t);
 extern void os_pin_host_thread(void);
@@ -250,9 +256,16 @@ static DWORD WINAPI lan_worker(void *unused) {
     for(;;) {
         /* audit 05: wait for a datagram (libzt: poll, not a 2 ms sleep loop), at most 20 ms or until a simulated one is due */
         unsigned wait_ms=net_sim_wait(GetTickCount64(),20);
+#ifdef _WIN32
         fd_set read; FD_ZERO(&read); FD_SET(L.fd,&read); struct timeval timeout={0,(long)wait_ms*1000};
         SOCKET relay=relay_requested()?relay_socket():INVALID_SOCKET; if(relay!=INVALID_SOCKET) FD_SET(relay,&read);
         if(zt_requested())zt_wait(wait_ms);else select(0,&read,NULL,NULL,&timeout);
+#else
+        /* poll, not select: a game process holds many descriptors, and FD_SET past FD_SETSIZE overruns the set */
+        SOCKET relay=relay_requested()?relay_socket():INVALID_SOCKET;
+        struct pollfd wait[2]={{L.fd,POLLIN,0},{relay,POLLIN,0}};
+        if(zt_requested())zt_wait(wait_ms);else poll(wait,relay!=INVALID_SOCKET?2:1,(int)wait_ms);
+#endif
         AcquireSRWLockExclusive(&L.lock);
         if(L.stop) {ReleaseSRWLockExclusive(&L.lock);break;}
         /* A finite receive budget keeps timers/state changes responsive to flood. */
@@ -304,7 +317,11 @@ static int lan_interface(void) {
     if(wanted && !strcmp(wanted,"127.0.0.1")) {L.interface_ip=0x7f000001;L.interface_mask=0xff000000;L.broadcast=0x7fffffff;return 1;}
     SOCKET s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP); INTERFACE_INFO interfaces[64]; DWORD bytes=0;
     if(s==INVALID_SOCKET) return 0;
+#ifdef _WIN32
     int ok=WSAIoctl(s,SIO_GET_INTERFACE_LIST,NULL,0,interfaces,sizeof interfaces,&bytes,NULL,NULL)==0; closesocket(s);
+#else
+    int ok=svc_interface_list(interfaces,64,&bytes)==0; closesocket(s);
+#endif
     uint32_t desired=0; if(wanted) {struct in_addr a; if(InetPtonA(AF_INET,wanted,&a)!=1) return 0; desired=ntohl(a.s_addr);}
     if(!desired) desired=lan_route_ip();
     L.interface_ip=0;
@@ -343,9 +360,14 @@ static void ldn_init(Ctx *c) {
         if(L.fd==INVALID_SOCKET) ok=0;
         else {
             BOOL yes=TRUE; setsockopt(L.fd,SOL_SOCKET,SO_BROADCAST,(char *)&yes,sizeof yes);
+#ifdef _WIN32
             setsockopt(L.fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,(char *)&yes,sizeof yes);
             BOOL no=FALSE;DWORD ignored;
             WSAIoctl(L.fd,SIO_UDP_CONNRESET,&no,sizeof no,NULL,0,&ignored,NULL,NULL);
+#else
+            /* No SO_REUSEADDR: the bind below is exclusive, so a second game on this PC takes the next port slot, as on
+             * Windows. An unconnected BSD UDP socket never reports ICMP port-unreachable (SIO_UDP_CONNRESET's job). */
+#endif
             struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_addr.s_addr=htonl((L.interface_ip>>24)==127?L.interface_ip:INADDR_ANY);
             ok=0; for(int i=0;i<LDN_PORT_SLOTS;i++) {a.sin_port=htons((uint16_t)(L.base_port+i)); if(bind(L.fd,(struct sockaddr *)&a,sizeof a)==0) {L.bound_port=L.base_port+i;ok=1;break;}}
             u_long nonblock=1; if(ok && ioctlsocket(L.fd,FIONBIO,&nonblock)) ok=0;

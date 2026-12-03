@@ -15,8 +15,14 @@
  * after destroy, barrier inside a pass, a view of an image in an unexpected layout) and prints every new pipeline. */
 #include <stdarg.h>
 #include <math.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#endif
+#ifdef _WIN32
+#ifdef _WIN32
 #include <direct.h>
+#endif
+#endif
 #include "tex_decode.h"
 #include "pc_geometry.h"
 static int have_targets_live(void);
@@ -97,6 +103,8 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     D.f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES; D.f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     D.f2.pNext = &D.f11; D.f11.pNext = &D.f12; D.f12.pNext = &D.f13; tail = &D.f13.pNext;
     D.exts[D.next++] = "VK_KHR_swapchain";
+    if (has_name(dext, ndext, "VK_KHR_portability_subset"))
+        D.exts[D.next++] = "VK_KHR_portability_subset";
     if(V.has_caps2 && has_name(dext,ndext,"VK_EXT_full_screen_exclusive")) {V.has_fse=1;D.exts[D.next++]="VK_EXT_full_screen_exclusive";}
 #define EXT(flag, name, st, stype) if (has_name(dext, ndext, name)) { D.flag = 1; D.exts[D.next++] = name; D.st.sType = stype; *tail = &D.st; tail = &D.st.pNext; }
     EXT(has_vids, "VK_EXT_vertex_input_dynamic_state", vids, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT)
@@ -119,6 +127,10 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     D.has_vids = D.has_vids && D.vids.vertexInputDynamicState; D.has_cbc = D.has_cbc && D.cbc.customBorderColors && D.cbc.customBorderColorWithoutFormat;
     D.has_pv = D.has_pv && D.pv.provokingVertexLast; D.has_iu8 = D.has_iu8 && D.iu8.indexTypeUint8; D.has_plr = D.has_plr && D.plr.primitiveTopologyListRestart;
     D.has_dcc = D.has_dcc && D.dcc.depthClipControl;
+    D.has_vad = D.has_vad && D.vad.vertexAttributeInstanceRateDivisor;
+#ifndef _WIN32
+    if (getenv("STRIKERS_VK_STATIC_VERTEX_INPUT")) D.has_vids = 0;  /* exercise the portability path on any driver */
+#endif
     /* blend / mask / polygon / multisample state out of the pipeline key, only when the GPU has ALL of these (else all stay in the key) */
     D.has_eds3 = D.has_eds3 && D.eds3.extendedDynamicState3ColorBlendEnable && D.eds3.extendedDynamicState3ColorBlendEquation && D.eds3.extendedDynamicState3ColorWriteMask && D.eds3.extendedDynamicState3PolygonMode &&
                  D.eds3.extendedDynamicState3AlphaToCoverageEnable && D.eds3.extendedDynamicState3SampleMask && (D.eds3.extendedDynamicState3DepthClampEnable || !D.f2.features.depthClamp);
@@ -137,7 +149,13 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
                !D.ext_gpl ? "the driver has NO VK_EXT_graphics_pipeline_library: fallen back" : "the driver lacks extended dynamic state 3 or dynamic vertex input: fallen back", e ? e : "not set", VK_GPL_DEFAULT);
     }
     if (!D.f13.dynamicRendering || !D.f13.synchronization2) vkd_fail("the device lacks dynamicRendering / synchronization2");
-    if (!D.has_vids) nvn_vk_missing("a GPU without VK_EXT_vertex_input_dynamic_state (the vertex layout is not yet part of the pipeline key)");
+    if (!D.has_vids) {
+#ifdef _WIN32
+        nvn_vk_missing("a GPU without VK_EXT_vertex_input_dynamic_state (the vertex layout is not yet part of the pipeline key)");
+#else
+        printf("nvn_vk: vertex layouts are part of the pipeline key (static Vulkan vertex input)\n");
+#endif
+    }
     if (!D.f2.features.textureCompressionBC) nvn_vk_missing("a GPU without BC texture compression");
     di->enabledExtensionCount = D.next; di->ppEnabledExtensionNames = D.exts; di->pNext = &D.f2;
     printf("nvn_vk: features: vertex input dynamic %d, custom border colour %d, provoking vertex last %d, 8-bit indices %d, list restart %d, ASTC %d, depth clamp %d, wide lines %d, robust buffers %d\n",
@@ -152,7 +170,9 @@ static int g_nblk;
 static LONG64 g_mem_total, g_mem_leak;
 /* Audit 05 (F60): what memory was left when the driver refused something: the PC's commit (system memory plus page file, which
  * every game's Vulkan memory is charged to on Windows), this process's private bytes and its Vulkan memory. */
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 static void vk_memory_note(char *out, size_t n) {
     MEMORYSTATUSEX ms; memset(&ms, 0, sizeof ms); ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
     PROCESS_MEMORY_COUNTERS_EX pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
@@ -947,7 +967,7 @@ static float rs_wide(void) {
 }
 #define RS_ON (rs_scale() != 1.0f || rs_wide() != 1.0f)
 #define PC_BYTES (rs_wide() != 1.0f ? 24 : RS_ON ? 20 : 16)    /* MXPC: mx_alpha, mx_point_size, mx_fcs, mx_fcsy, mx_wide */
-#define PC_STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | (rs_wide() != 1.0f ? VK_SHADER_STAGE_GEOMETRY_BIT : 0))    /* ultrawide: geometry stages read mx_wide */
+#define PC_STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | (D.f2.features.geometryShader && rs_wide() != 1.0f ? VK_SHADER_STAGE_GEOMETRY_BIT : 0))    /* ultrawide: geometry stages read mx_wide */
 /* Scene attachments include the game's dynamic-resolution sizes (for example
  * 1723x969), not just 1920x1080. Keep paired colour/depth targets in one grid.
  * Scale the bloom pyramid too; its normalized taps stay tied to the scene.
@@ -1044,7 +1064,9 @@ static uint32_t index_max(uint64_t addr, int count, unsigned t) {
     }
     const uint8_t *src = P(addr);
     uint32_t mx = 0;
-    int k = 0, per = 16 >> t;                      /* indices in 16 bytes */
+    int k = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    int per = 16 >> t;                      /* indices in 16 bytes */
     __m128i ones = _mm_set1_epi8(-1), rs = R.restart ? ones : _mm_setzero_si128();
     if (t == 0) {
         __m128i m = _mm_setzero_si128();
@@ -1067,6 +1089,7 @@ static uint32_t index_max(uint64_t addr, int count, unsigned t) {
         uint32_t b[4]; _mm_storeu_si128((__m128i *)b, _mm_xor_si128(m, flip));
         for (int i = 0; i < per; i++) if (b[i] > mx) mx = b[i];
     }
+#endif
     if (t == 0) { for (; k < count; k++) { uint32_t v = src[k]; if (v > mx && !(R.restart && v == 0xFFu)) mx = v; } }
     else if (t == 1) { const uint16_t *p16 = (const uint16_t *)src; for (; k < count; k++) { uint32_t v = p16[k]; if (v > mx && !(R.restart && v == 0xFFFFu)) mx = v; } }
     else { const uint32_t *p32 = (const uint32_t *)src; for (; k < count; k++) { uint32_t v = p32[k]; if (v > mx && !(R.restart && v == 0xFFFFFFFFu)) mx = v; } }
@@ -2988,17 +3011,8 @@ static int draw_prepare(unsigned prim) {
         memcpy(k.blend, R.blend, sizeof k.blend);
     }
     pkey_targets(&k);
-    Pipe *p = gs ? gs_pipe_get(&k, vs, gs, fs) : pipe_get(&k, vs, fs);
-    if (!p) return 0;                              /* shader_wait = skip: the pipeline is being made by a worker, the draw is left out (counted in pipe_get) */
-    if (gs) g_gs_draws++;
-    if (!R.pipe_bound) R.dyn3_dirty = 1;          /* a new command buffer, or a pipeline of our own with static state was bound */
-    if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
-    if (R.dyn_dirty || (D.dynamic_dcc && g_dl.clip!=(uint32_t)((nvn_front_clip_modes()>>8)==0))) { set_dynamic_state(); R.dyn_dirty = 0; }
-    if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
-    if (gs && g_gs_dbg_fs) { vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); R.dyn_dirty = 1; g_dyn_inval = 1; }      /* STRIKERS_VK_GS_DEBUG=3 (gs_pipe_get) */
-    vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]);
-    vkCmdSetPrimitiveRestartEnable(R.cmd, R.restart && (D.has_plr || prim == 3 || prim == 5 || prim == 6));
     /* 4. vertex input */
+    Pipe *p;
     {
         VkVertexInputBindingDescription2EXT bd[17];
         VkVertexInputAttributeDescription2EXT ad[16];
@@ -3033,7 +3047,33 @@ static int draw_prepare(unsigned prim) {
             for (uint32_t i = 0; i < na; i++) if (ad[i].binding == 16) ad[i].binding = nb;
             vb[nb] = R.zero; vo[nb] = 65536; nb++;
         }
-        {   /* set again only when it differs from the last one set in this command buffer (R.vi_dirty: a new command buffer,
+#ifndef _WIN32
+        if (!D.has_vids) {
+            k.binding_count = nb;
+            k.attribute_count = na;
+            for (uint32_t i = 0; i < nb; i++) {
+                if (bd[i].divisor > 1 && !D.has_vad) {
+                    nvn_vk_missing("a vertex instance divisor greater than one on a GPU without vertex attribute divisors");
+                    return 0;
+                }
+                k.bindings[i] = (VkVertexInputBindingDescription){bd[i].binding, bd[i].stride, bd[i].inputRate};
+                k.divisors[i] = bd[i].divisor;
+            }
+            for (uint32_t i = 0; i < na; i++)
+                k.attributes[i] = (VkVertexInputAttributeDescription){ad[i].location, ad[i].binding, ad[i].format, ad[i].offset};
+        }
+#endif
+        p = gs ? gs_pipe_get(&k, vs, gs, fs) : pipe_get(&k, vs, fs);
+        if (!p) return 0;                              /* shader_wait = skip: the pipeline is being made by a worker, the draw is left out (counted in pipe_get) */
+        if (gs) g_gs_draws++;
+        if (!R.pipe_bound) R.dyn3_dirty = 1;          /* a new command buffer, or a pipeline of our own with static state was bound */
+        if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
+        if (R.dyn_dirty || (D.dynamic_dcc && g_dl.clip!=(uint32_t)((nvn_front_clip_modes()>>8)==0))) { set_dynamic_state(); R.dyn_dirty = 0; }
+        if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
+        if (gs && g_gs_dbg_fs) { vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); R.dyn_dirty = 1; g_dyn_inval = 1; }      /* STRIKERS_VK_GS_DEBUG=3 (gs_pipe_get) */
+        vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]);
+        vkCmdSetPrimitiveRestartEnable(R.cmd, R.restart && (D.has_plr || prim == 3 || prim == 5 || prim == 6));
+        if (vkCmdSetVertexInputEXT) {   /* set again only when it differs from the last one set in this command buffer (R.vi_dirty: a new command buffer,
              * or a pipeline of our own set another one); the descriptions are memset, so memcmp compares them whole */
             static VkVertexInputBindingDescription2EXT lbd[17];
             static VkVertexInputAttributeDescription2EXT lad[16];
@@ -3178,7 +3218,7 @@ static void stencil_clear_masked(uint32_t mask, uint32_t value, int sx, int sy, 
     vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); vkCmdSetDepthWriteEnable(R.cmd, VK_FALSE); vkCmdSetDepthCompareOp(R.cmd, VK_COMPARE_OP_ALWAYS); vkCmdSetStencilTestEnable(R.cmd, VK_TRUE);
     vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS);
     vkCmdSetDepthBiasEnable(R.cmd, VK_FALSE); vkCmdSetPrimitiveRestartEnable(R.cmd, VK_FALSE); vkCmdSetRasterizerDiscardEnable(R.cmd, VK_FALSE);
-    vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
+    if (vkCmdSetVertexInputEXT) vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
     R.vi_dirty = 1;                                /* the next draw sets its own vertex input again */
     vkCmdDraw(R.cmd, 3, 1, 0, 0);
     R.pipe_bound = NULL; R.dyn_dirty = 1; g_dyn_inval = 1;      /* the states set above are not those set_dynamic_state last sent */
@@ -4790,7 +4830,7 @@ static void vkd_init(void) {
 #define X(n) n = (PFN_##n)vkGetDeviceProcAddr(V.device, #n); if (!n) vkd_fail("the device has no " #n);
     VKD(X)
 #undef X
-    vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
+    if (D.has_vids) vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
     if (D.has_push) { vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(V.device, "vkCmdPushDescriptorSetKHR"); if (!vkCmdPushDescriptorSetKHR) D.has_push = 0; }
     if (D.has_eds3) {
 #define X3(n) n = (PFN_##n)vkGetDeviceProcAddr(V.device, #n); if (!n) vkd_fail("the device has VK_EXT_extended_dynamic_state3 but no " #n);
@@ -4831,6 +4871,26 @@ static void vkd_init(void) {
     cmd_wait_all();
     CreateDirectoryA("../cache/vk", NULL);
     prewarm_start();
+#ifndef _WIN32
+    if (!D.has_vids && getenv("STRIKERS_VK_SELFTEST")) {
+        VStage stage = {0};
+        stage.mod = module_from_glsl(0, "#version 460\nlayout(location=0) in vec2 point; void main() { gl_Position = vec4(point, 0, 1); }\n",
+                                     "fixed vertex input self-test", &g_spv_unused, NULL);
+        if (!stage.mod) vkd_fail("fixed vertex input test shader could not compile");
+        static const VkFormat red = VK_FORMAT_R8G8B8A8_UNORM;
+        Pipe pipe = {.vs = &stage, .k = {.sample_mask = 0xffffffffu, .topo_class = 2, .ncolor = 1,
+                     .cfmt = {red}, .samples = 1, .poly = 2, .logic = 3, .binding_count = 1,
+                     .attribute_count = 1, .bindings = {{0, 8, VK_VERTEX_INPUT_RATE_VERTEX}},
+                     .attributes = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}}}};
+        pipe_build(&pipe);
+        vkDestroyPipeline(V.device, pipe.p, NULL);
+        vkDestroyPipelineLayout(V.device, pipe.layout, NULL);
+        vkDestroyDescriptorSetLayout(V.device, pipe.dl[0], NULL);
+        vkDestroyDescriptorSetLayout(V.device, pipe.dl[1], NULL);
+        vkDestroyShaderModule(V.device, stage.mod, NULL);
+        printf("nvn_vk: fixed vertex input pipeline self-test passed\n");
+    }
+#endif
     wd_start();
     printf("nvn_vk: drawing part ready: %d command buffers in flight, stream ring %llu MB, %u memory types; debug checks %s\n", NSLOT, (unsigned long long)(R.ring_size >> 20), (unsigned)D.mp.memoryTypeCount, D.debug ? "on" : "off (STRIKERS_VK_DEBUG=1)");
     astc_gpu_init(D.f2.features.textureCompressionASTC_LDR != 0);     /* astc_gpu.inc */

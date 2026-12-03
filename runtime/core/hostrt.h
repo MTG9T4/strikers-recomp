@@ -40,5 +40,9 @@ Ctx *host_exchange_context(Ctx *c); /* active context follows host fiber switche
 uint64_t guest_function_of(uint64_t host_rip);
 void print_import_summary(FILE *out);
 void trace_printf(const char *fmt, ...);
+#ifndef _WIN32
+/* POSIX: return addresses of the host stack (innermost first) from a signal handler's ucontext (frame-pointer chain) */
+int host_stack_frames(void *ucontext, uintptr_t *out, int max);
+#endif
 
 #endif

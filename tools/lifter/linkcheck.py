@@ -18,29 +18,32 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
 import target as T  # noqa: E402
+sys.path.insert(0, HERE)
+import toolchain as TC  # noqa: E402
 OBJ = T.build('obj', 'main')
 GEN = T.build('lift', 'main')
-CLANG = os.path.join(os.environ.get('LLVM_ROOT', os.path.join(REPO, 'deps', 'llvm')), 'bin', 'clang.exe')
+CLANG = TC.clang()
 FUNCS = T.build('functions', 'main_functions.tsv')
 
 
 def main():
-    objs = sorted(os.path.join(OBJ, n) for n in os.listdir(OBJ) if n.endswith('.obj'))
+    objs = sorted(os.path.join(OBJ, n) for n in os.listdir(OBJ) if n.endswith(TC.OBJ))
     rsp = os.path.join(OBJ, '_linkcheck.rsp')
     with open(rsp, 'w') as f:
         f.write('\n'.join('"%s"' % o.replace('\\', '/') for o in objs))
-    dll = T.build('obj', 'main_linkcheck.dll')
+    dll = T.build('obj', TC.shlib('main_linkcheck') if not TC.WINDOWS else 'main_linkcheck.dll')
     t = time.time()
     r = subprocess.run([CLANG, '-shared', '-O1', '-w', '-I', os.path.join(REPO, 'runtime', 'core'), '-I', GEN,
-                        os.path.join(HERE, 'linkcheck_stub.c'), '@' + rsp, '-o', dll], capture_output=True, text=True)
+                        os.path.join(HERE, 'linkcheck_stub.c'), '@' + rsp, '-o', dll]
+                       + ([] if TC.WINDOWS or TC.MACOS else ['-fPIC', '-Wl,-z,defs']), capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
-    unresolved = [l for l in out.split('\n') if 'unresolved' in l.lower()]
+    unresolved = [l for l in out.split('\n') if 'unresolved' in l.lower() or (not TC.WINDOWS and 'undefined' in l.lower())]
     print('link: %d objects, exit %d, %.0fs, %d unresolved-symbol lines' % (len(objs), r.returncode, time.time() - t,
                                                                             len(unresolved)))
     if r.returncode:
         print(out[-3000:])
         sys.exit(1)
-    lib = ctypes.WinDLL(dll)
+    lib = ctypes.WinDLL(dll) if TC.WINDOWS else ctypes.CDLL(dll)
     lib.linkcheck_count.restype = ctypes.c_int
     n = lib.linkcheck_count()
     listed = sum(1 for _ in open(FUNCS, encoding='utf-8')) - 1

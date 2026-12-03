@@ -14,12 +14,18 @@ static Mod *g_mods; static int g_nmods, g_inited;
 static int mod_cmp(const void *a, const void *b) { return _stricmp(((const Mod *)a)->name, ((const Mod *)b)->name); }
 
 void mods_folder(char *out, size_t n) {
-    char exe[MAX_PATH]; DWORD got = GetModuleFileNameA(NULL, exe, MAX_PATH);
-    char *slash = got && got < MAX_PATH ? strrchr(exe, '\\') : NULL;
-    if (slash) *slash = 0; else snprintf(exe, sizeof exe, ".");
     const char *env = getenv("STRIKERS_MODS");
-    snprintf(out, n, "%s", env && env[0] ? env : exe);
-    if (!(env && env[0])) strncat(out, "\\mods", n - strlen(out) - 1);
+    if (env && *env) { snprintf(out, n, "%s", env); return; }
+#ifdef _WIN32
+    char exe[MAX_PATH];
+    DWORD got = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    char *slash = got && got < MAX_PATH ? strrchr(exe, '\\') : NULL;
+    if (slash) *slash = 0; else strcpy(exe, ".");
+    snprintf(out, n, "%s\\mods", exe);
+#else
+    const char *user = getenv("STRIKERS_USERDATA");
+    snprintf(out, n, "%s/mods", user && *user ? user : ".");
+#endif
 }
 
 int mods_init(void) {
@@ -114,6 +120,12 @@ void mods_set(const char *name, int on) {
     mods_folder(base, sizeof base);
     snprintf(off, sizeof off, "%s\\%s\\disabled", base, name);
     if (on) DeleteFileA(off);
-    else { HANDLE f = CreateFileA(off, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); if (f != INVALID_HANDLE_VALUE) CloseHandle(f); }
+    else {
+#ifndef _WIN32
+        plat_path(off);
+#endif
+        FILE *f = fopen(off, "wb");
+        if (f) fclose(f);
+    }
     printf("mods: %s switched %s (from the next start)\n", name, on ? "on" : "off");
 }

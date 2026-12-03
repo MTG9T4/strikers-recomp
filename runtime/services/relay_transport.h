@@ -4,7 +4,11 @@
  * tokens, kept as IPv4 words in 0.0.0.0/8 (never a real source address). */
 #ifndef STRIKERS_RELAY_TRANSPORT_H
 #define STRIKERS_RELAY_TRANSPORT_H
+#ifdef _WIN32
 #include <winsock2.h>
+#else
+#include "net_compat.h"
+#endif
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {

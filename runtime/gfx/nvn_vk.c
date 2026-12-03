@@ -23,16 +23,34 @@
  *                             exit, which the tests require to be 0) and skip it: a player sees a wrong picture for that
  *                             operation instead of a closed game. (=warn, the earlier switch for the default, is accepted.)
  *
- * Vulkan declarations: the Khronos headers of the Vulkan SDK. The loader is vulkan-1.dll. */
+ * Vulkan declarations: the Khronos headers of the Vulkan SDK. The loader is vulkan-1.dll.
+ *
+ * macOS: Vulkan on Metal through MoltenVK, a "portability" driver: the instance enumerates it with
+ * VK_KHR_portability_enumeration, the device enables VK_KHR_portability_subset, and the surface is VK_EXT_metal_surface on the
+ * CAMetalLayer of the window's view (display_sdl.inc made it on the main thread). The loader is libvulkan.1.dylib (beside the
+ * program, or the system's); without one, libMoltenVK.dylib is used directly (it exports the Vulkan functions itself). A
+ * MoltenVK_icd.json beside the program is given to the loader (VK_DRIVER_FILES) unless the environment names drivers already.
+ * Linux: libvulkan.so.1; the surface is made by SDL (X11 or Wayland). What the drawing part does where MoltenVK lacks a feature:
+ * nvn_vk_draw.c vkd_device_info. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <shlobj.h>
 /* the Khronos headers of the Vulkan SDK (VULKAN_HEADERS, -I in build_exe.py) */
 #define VK_USE_PLATFORM_WIN32_KHR
+#else
+#include "gfx_posix.h"
+#ifdef PLAT_MACOS
+#define VK_USE_PLATFORM_METAL_EXT
+#endif
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#ifdef PLAT_LINUX
+#include <SDL3/SDL_vulkan.h>
+#endif
 #include "nvn_front.h"
 #include "gfx_options.h"
 #include "pc_controls.h"
@@ -65,7 +83,7 @@ void display_before_present(void);
     X(void, vkGetPhysicalDeviceProperties, (VkPhysicalDevice, VkPhysicalDeviceProperties *)) \
     X(void, vkGetPhysicalDeviceQueueFamilyProperties, (VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *)) \
     X(VkResult, vkEnumerateDeviceExtensionProperties, (VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *)) \
-    X(VkResult, vkCreateWin32SurfaceKHR, (VkInstance, const VkWin32SurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *)) \
+    VKF_WIN32(X) \
     X(void, vkDestroySurfaceKHR, (VkInstance, VkSurfaceKHR, const VkAllocationCallbacks *)) \
     X(VkResult, vkGetPhysicalDeviceSurfaceSupportKHR, (VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32 *)) \
     X(VkResult, vkGetPhysicalDeviceSurfaceCapabilitiesKHR, (VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR *)) \
@@ -95,6 +113,11 @@ void display_before_present(void);
     X(void, vkDestroyFence, (VkDevice, VkFence, const VkAllocationCallbacks *)) \
     X(VkResult, vkWaitForFences, (VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t)) \
     X(VkResult, vkResetFences, (VkDevice, uint32_t, const VkFence *))
+#ifdef _WIN32
+#define VKF_WIN32(X) X(VkResult, vkCreateWin32SurfaceKHR, (VkInstance, const VkWin32SurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *))
+#else
+#define VKF_WIN32(X)                                      /* the surface: VK_EXT_metal_surface (macOS) or SDL (Linux), in nvn_vk_init */
+#endif
 #define X(ret, name, args) static ret (VKAPI_PTR *name) args;
 VKF(X)
 #undef X
@@ -191,6 +214,11 @@ static int has_name(const VkExtensionProperties *e, uint32_t n, const char *name
 
 /* ---------------------------------------------------------------- swapchain */
 int display_mode(void);
+#ifndef _WIN32
+/* exclusive fullscreen (VK_EXT_full_screen_exclusive) is Windows-only: never offered here (V.has_fse stays 0) */
+typedef VkResult (VKAPI_PTR *PFN_vkAcquireFullScreenExclusiveModeEXT)(VkDevice, VkSwapchainKHR);
+typedef VkResult (VKAPI_PTR *PFN_vkReleaseFullScreenExclusiveModeEXT)(VkDevice, VkSwapchainKHR);
+#endif
 static PFN_vkAcquireFullScreenExclusiveModeEXT pc_acquire_fse;
 static PFN_vkReleaseFullScreenExclusiveModeEXT pc_release_fse;
 static void pc_exclusive_update(void) {
@@ -243,6 +271,7 @@ static int swapchain_create(void) {
     ci.presentMode = V.mode;
     ci.clipped = VK_TRUE;
     V.sc_mode=display_mode();V.fse_allowed=0;
+#ifdef _WIN32
     VkSurfaceFullScreenExclusiveInfoEXT fse={VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT};
     VkSurfaceFullScreenExclusiveWin32InfoEXT win={VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT};
     win.hmonitor=MonitorFromWindow(V.hwnd,MONITOR_DEFAULTTONEAREST);
@@ -255,6 +284,7 @@ static int swapchain_create(void) {
         if(query && query(V.gpu,&info,&result)==VK_SUCCESS && support.fullScreenExclusiveSupported) {ci.pNext=&fse;V.fse_allowed=1;}
         else printf("pc-display: exclusive unsupported for this surface; borderless fallback\n");
     } else if(V.sc_mode==2)printf("pc-display: VK_EXT_full_screen_exclusive unavailable; borderless fallback\n");
+#endif
     r = vkCreateSwapchainKHR(V.device, &ci, NULL, &V.swapchain);
     if (r != VK_SUCCESS) vk_fatal("vkCreateSwapchainKHR", r);
     V.image_count = 16;
@@ -291,18 +321,35 @@ static void vk_cache_mkdir(const char *path) {
     if (!_fullpath(full, path, sizeof full)) { printf("nvn_vk: cache path could not be resolved: %s\n", path); return; }
     /* CreateDirectory only creates one level. A clean checkout has no cache
      * parent yet; silently failing here discarded every SPIR-V/stage record. */
+#ifdef _WIN32
     int result = SHCreateDirectoryExA(NULL, full, NULL);
     if (result != ERROR_SUCCESS && result != ERROR_ALREADY_EXISTS && result != ERROR_FILE_EXISTS)
         printf("nvn_vk: cache directory %s could not be created (Windows error %d)\n", full, result);
+#else
+    int result = gfx_mkdirs(full);
+    if (result) printf("nvn_vk: cache directory %s could not be created (%s)\n", full, strerror(result));
+#endif
 }
 static void nv_cache_dir(void) {
     const char *off = getenv("STRIKERS_VK_NVCACHE"), *set = getenv("__GL_SHADER_DISK_CACHE_PATH"), *own = getenv("STRIKERS_VK_CACHE");
     char rel[260], dir[260], exe[MAX_PATH] = "";
     GetModuleFileNameA(NULL, exe, sizeof exe);
+#ifdef _WIN32
     const char *base = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe;
+#else
+    const char *base = strrchr(exe, '/') ? strrchr(exe, '/') + 1 : exe;
+#ifdef PLAT_MACOS
+    return;                                        /* NVIDIA's driver only: MoltenVK has no such cache (Metal keeps its own) */
+#endif
+#endif
     if (off && !atoi(off)) { printf("nvn_vk: STRIKERS_VK_NVCACHE=0: the driver's shader disk cache stays in its own folder\n"); return; }
     if (set && set[0]) { printf("nvn_vk: the driver's shader disk cache: %s (__GL_SHADER_DISK_CACHE_PATH)\n", set); return; }
-    if (!(own && own[0]) && _stricmp(base, "strikers_native.exe") && _stricmp(base, "strikers_user.exe")) {
+#ifdef _WIN32
+    int player = !_stricmp(base, "strikers_native.exe") || !_stricmp(base, "strikers_user.exe");
+#else
+    int player = plat_player_executable();
+#endif
+    if (!(own && own[0]) && !player) {
         printf("nvn_vk: the driver's shader disk cache stays in its own folder (a test copy without STRIKERS_VK_CACHE)\n");
         return;
     }
@@ -317,13 +364,27 @@ static void nv_cache_dir(void) {
 
 /* Render thread, once. Returns 1; any failure prints its cause and ends the process with code 5 (as the OpenGL path does). */
 int nvn_vk_init(void *hwnd) {
+#ifdef _WIN32
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
     static const char *const k_wanted[] = {"VK_KHR_swapchain", "VK_EXT_extended_dynamic_state3", "VK_EXT_vertex_input_dynamic_state", "VK_KHR_push_descriptor", "VK_EXT_custom_border_color",
                                            "VK_EXT_conservative_rasterization", "VK_EXT_external_memory_host", "VK_EXT_depth_clip_control", "VK_EXT_provoking_vertex", "VK_EXT_4444_formats",
                                            "VK_EXT_index_type_uint8", "VK_EXT_full_screen_exclusive", "VK_EXT_blend_operation_advanced", "VK_KHR_pipeline_library"};
     VkResult r;
     V.hwnd = hwnd;
     nv_cache_dir();                                /* before the driver is loaded */
+#ifdef PLAT_MACOS
+    if (!getenv("VK_DRIVER_FILES") && !getenv("VK_ICD_FILENAMES")) {
+        char path[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+        char *name = n && n < sizeof path ? strrchr(path, '/') : NULL;
+        const char suffix[] = "/../Resources/vulkan/icd.d/MoltenVK_icd.json";
+        if (name && (size_t)(name - path) + sizeof suffix <= sizeof path) {
+            memcpy(name, suffix, sizeof suffix);
+            if (access(path, R_OK) == 0) setenv("VK_DRIVER_FILES", path, 0);
+        }
+    }
+#endif
     V.loader = LoadLibraryA("vulkan-1.dll");
     if (!V.loader) { printf("nvn_vk: vulkan-1.dll cannot be loaded (error %lu): no Vulkan driver on this PC\n", GetLastError()); fflush(stdout); ExitProcess(5); }
 #define X(ret, name, args) name = vk_sym(#name);
@@ -338,12 +399,34 @@ int nvn_vk_init(void *hwnd) {
     uint32_t niext = 128;
     r = vkEnumerateInstanceExtensionProperties(NULL, &niext, iext);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) vk_fatal("vkEnumerateInstanceExtensionProperties", r);
-    const char *exts[5], *layers[1];
+    const char *exts[32], *layers[1];
     uint32_t next = 0, nlayers = 0;
     if(has_name(iext,niext,"VK_KHR_get_surface_capabilities2")) {exts[next++]="VK_KHR_get_surface_capabilities2";V.has_caps2=1;}
-    exts[next++] = "VK_KHR_surface"; exts[next++] = "VK_KHR_win32_surface";
-    if(has_name(iext,niext,"VK_EXT_swapchain_colorspace"))exts[next++]="VK_EXT_swapchain_colorspace";   /* HDR10 surface formats (hdr_present.inc) */
-    if (!has_name(iext, niext, "VK_KHR_surface") || !has_name(iext, niext, "VK_KHR_win32_surface")) { printf("nvn_vk: the Vulkan loader has no VK_KHR_surface / VK_KHR_win32_surface\n"); fflush(stdout); ExitProcess(5); }
+#ifdef PLAT_LINUX
+    uint32_t nsurface = 0;
+    const char *const *surface = SDL_Vulkan_GetInstanceExtensions(&nsurface);
+    if (!surface || nsurface > 26) {
+        fprintf(stderr, "nvn_vk: SDL Vulkan extensions: %s\n", SDL_GetError());
+        ExitProcess(5);
+    }
+    for (uint32_t i = 0; i < nsurface; i++) exts[next++] = surface[i];
+#else
+    exts[next++] = VK_KHR_SURFACE_EXTENSION_NAME;
+#ifdef PLAT_MACOS
+    exts[next++] = VK_EXT_METAL_SURFACE_EXTENSION_NAME;
+    exts[next++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+#else
+    exts[next++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#endif
+#endif
+    for (uint32_t i = 0; i < next; i++) {
+        if (!has_name(iext, niext, exts[i])) {
+            fprintf(stderr, "nvn_vk: unavailable instance extension %s\n", exts[i]);
+            ExitProcess(5);
+        }
+    }
+    if (has_name(iext, niext, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+        exts[next++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     { const char *e = getenv("STRIKERS_VK_VALIDATE"); V.validate = e && atoi(e) != 0; }
     if (V.validate) {
         static VkLayerProperties lp[64];
@@ -360,6 +443,9 @@ int nvn_vk_init(void *hwnd) {
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
+#ifdef PLAT_MACOS
+    ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
     ici.enabledLayerCount = nlayers; ici.ppEnabledLayerNames = layers; ici.enabledExtensionCount = next; ici.ppEnabledExtensionNames = exts;
     r = vkCreateInstance(&ici, NULL, &V.instance);
     if (r != VK_SUCCESS) vk_fatal("vkCreateInstance", r);
@@ -376,11 +462,27 @@ int nvn_vk_init(void *hwnd) {
         printf("nvn_vk: validation layer on (VK_LAYER_KHRONOS_validation); messages are printed as vk-validation:\n");
     }
 
-    VkWin32SurfaceCreateInfoKHR si;
-    memset(&si, 0, sizeof si);
-    si.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR; si.hinstance = GetModuleHandleA(NULL); si.hwnd = hwnd;
+#ifdef _WIN32
+    VkWin32SurfaceCreateInfoKHR si = {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    si.hinstance = GetModuleHandleA(NULL);
+    si.hwnd = hwnd;
     r = vkCreateWin32SurfaceKHR(V.instance, &si, NULL, &V.surface);
     if (r != VK_SUCCESS) vk_fatal("vkCreateWin32SurfaceKHR", r);
+#elif defined(PLAT_MACOS)
+    extern void *display_metal_layer(void);
+    PFN_vkCreateMetalSurfaceEXT create_surface = (PFN_vkCreateMetalSurfaceEXT)
+        vkGetInstanceProcAddr(V.instance, "vkCreateMetalSurfaceEXT");
+    VkMetalSurfaceCreateInfoEXT si = {VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+    si.pLayer = display_metal_layer();
+    if (!create_surface || !si.pLayer) vk_fatal("Metal surface unavailable", VK_ERROR_INITIALIZATION_FAILED);
+    r = create_surface(V.instance, &si, NULL, &V.surface);
+    if (r != VK_SUCCESS) vk_fatal("vkCreateMetalSurfaceEXT", r);
+#else
+    if (!SDL_Vulkan_CreateSurface(hwnd, V.instance, NULL, &V.surface)) {
+        fprintf(stderr, "nvn_vk: SDL Vulkan surface: %s\n", SDL_GetError());
+        ExitProcess(5);
+    }
+#endif
 
     /* device: discrete > integrated > virtual > other; needs one queue family with graphics + compute that can present to the window */
     VkPhysicalDevice gpus[16];

@@ -31,7 +31,149 @@
 #include <stdlib.h>
 #include <string.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <io.h>
+#define HS "\\"                                  /* separator of host paths */
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <pwd.h>
+#define HS "/"
+/* ---- POSIX: the few Win32 file calls of this file, on file descriptors. A file handle is FSX_TAG | fd, so it can never
+ * be mistaken for a plat kernel object (heap pointers) or a packaged-RomFS handle (VH_TAG); CloseHandle sends file
+ * handles to close() and everything else to the plat CloseHandle. Reads and writes at an offset are pread/pwrite, as the
+ * OVERLAPPED offsets are on Windows (no shared file position). Share modes do not exist on POSIX: an open file can
+ * always be renamed over or deleted, which is what FILE_SHARE_DELETE asked for. */
+#define FSX_TAG 0x7F5A000000000000ull
+#define FSX_IS(h) (((uint64_t)(uintptr_t)(h) & 0xFFFF000000000000ull) == FSX_TAG)
+#define FSX_FD(h) ((int)((uint64_t)(uintptr_t)(h) & 0xFFFFFFFFull))
+#ifndef GENERIC_READ
+#define GENERIC_READ 0x80000000u
+#define GENERIC_WRITE 0x40000000u
+#endif
+#ifndef DELETE
+#define DELETE 0x00010000u
+#endif
+#ifndef FILE_SHARE_READ
+#define FILE_SHARE_READ 1u
+#define FILE_SHARE_WRITE 2u
+#define FILE_SHARE_DELETE 4u
+#endif
+#ifndef CREATE_ALWAYS
+#define CREATE_ALWAYS 2u
+#define OPEN_EXISTING 3u
+#endif
+#ifndef FILE_BEGIN
+#define FILE_BEGIN 0u
+#endif
+#ifndef ERROR_READ_FAULT
+#define ERROR_READ_FAULT EIO
+#endif
+#ifndef ERROR_ACCESS_DENIED
+#define ERROR_ACCESS_DENIED EACCES
+#endif
+typedef struct { DWORD Offset, OffsetHigh; } fsx_OVERLAPPED;
+#define OVERLAPPED fsx_OVERLAPPED
+static HANDLE fsx_CreateFileA(const char *path, DWORD access, DWORD share, void *sa, DWORD disposition, DWORD attr, HANDLE tmpl) {
+    (void)share; (void)sa; (void)attr; (void)tmpl;
+    int flags = (access & GENERIC_WRITE) ? ((access & GENERIC_READ) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    if (disposition == CREATE_ALWAYS) flags |= O_CREAT | O_TRUNC;
+    char p[MAX_PATH]; snprintf(p, sizeof p, "%s", path); plat_path(p);
+    int fd = open(p, flags | O_CLOEXEC, 0644);
+    if (fd < 0) return INVALID_HANDLE_VALUE;
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) { close(fd); errno = EISDIR; return INVALID_HANDLE_VALUE; }
+    return (HANDLE)(uintptr_t)(FSX_TAG | (uint64_t)(unsigned)fd);
+}
+static BOOL fsx_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, OVERLAPPED *ov) {
+    ssize_t r;
+    do r = ov ? pread(FSX_FD(h), buf, n, (off_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset)) : read(FSX_FD(h), buf, n); while (r < 0 && errno == EINTR);
+    *got = r > 0 ? (DWORD)r : 0;
+    return r >= 0;
+}
+static BOOL fsx_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, OVERLAPPED *ov) {
+    DWORD done = 0;
+    uint64_t at = ov ? ((uint64_t)ov->OffsetHigh << 32) | ov->Offset : 0;
+    while (done < n) {                         /* WriteFile writes everything or fails */
+        ssize_t r = ov ? pwrite(FSX_FD(h), (const char *)buf + done, n - done, (off_t)(at + done)) : write(FSX_FD(h), (const char *)buf + done, n - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { *put = done; return FALSE; }
+        done += (DWORD)r;
+    }
+    *put = done;
+    return TRUE;
+}
+static BOOL fsx_GetFileSizeEx(HANDLE h, LARGE_INTEGER *size) { struct stat st; if (fstat(FSX_FD(h), &st)) return FALSE; size->QuadPart = (LONGLONG)st.st_size; return TRUE; }
+static BOOL fsx_SetFilePointerEx(HANDLE h, LARGE_INTEGER to, LARGE_INTEGER *now, DWORD how) {
+    off_t r = lseek(FSX_FD(h), (off_t)to.QuadPart, how == FILE_BEGIN ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END);
+    if (r < 0) return FALSE;
+    if (now) now->QuadPart = (LONGLONG)r;
+    return TRUE;
+}
+static BOOL fsx_SetEndOfFile(HANDLE h) { off_t at = lseek(FSX_FD(h), 0, SEEK_CUR); return at >= 0 && !ftruncate(FSX_FD(h), at); }
+static int fsx_fsync(int fd) {
+#ifdef F_FULLFSYNC
+    if (!fcntl(fd, F_FULLFSYNC)) return 0;     /* macOS: fsync alone leaves the data in the drive's cache */
+#endif
+    return fsync(fd);
+}
+static BOOL fsx_FlushFileBuffers(HANDLE h) { return FSX_IS(h) && !fsx_fsync(FSX_FD(h)); }
+static BOOL fsx_CloseHandle(HANDLE h) { if (FSX_IS(h)) return !close(FSX_FD(h)); return CloseHandle(h); }
+static BOOL fsx_SetFileAttributesA(const char *path, DWORD attr) {      /* only "not read-only" is ever asked for */
+    char p[MAX_PATH]; struct stat st; snprintf(p, sizeof p, "%s", path); plat_path(p);
+    if (stat(p, &st)) return FALSE;
+    return (attr & FILE_ATTRIBUTE_READONLY) ? !chmod(p, st.st_mode & ~0222u) : !chmod(p, st.st_mode | 0200u);
+}
+static UINT fsx_GetTempFileNameA(const char *dir, const char *prefix, UINT unique, char *out) {
+    (void)unique;
+    snprintf(out, MAX_PATH, "%s/%.3sXXXXXX", dir, prefix); plat_path(out);
+    int fd = mkstemp(out);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+#define CreateFileA fsx_CreateFileA
+#define ReadFile fsx_ReadFile
+#define WriteFile fsx_WriteFile
+#define GetFileSizeEx fsx_GetFileSizeEx
+#define SetFilePointerEx fsx_SetFilePointerEx
+#define SetEndOfFile fsx_SetEndOfFile
+#define FlushFileBuffers fsx_FlushFileBuffers
+#define CloseHandle fsx_CloseHandle
+#define SetFileAttributesA fsx_SetFileAttributesA
+#define GetTempFileNameA fsx_GetTempFileNameA
+/* RomFS paths in the game's own case: on a case-sensitive disk (Linux; case-sensitive APFS) the extracted files or a
+ * mod's may be spelled differently. `path` exists as given, or each component from `keep` on is looked up without regard
+ * to case and the path is rewritten in the disk's spelling. 1 when it now exists. Misses are rare (the dump keeps the
+ * RomFS names), so a directory scan per missing component costs nothing in practice. */
+int fs_ci_resolve(char *path, size_t keep) {
+    struct stat st;
+    if (!lstat(path, &st)) return 1;
+    size_t len = strlen(path);
+    if (keep > len) return 0;
+    for (size_t at = keep; at < len;) {
+        while (at < len && path[at] == '/') at++;
+        if (at >= len) break;
+        size_t end = at; while (end < len && path[end] != '/') end++;
+        char save = path[end]; path[end] = 0;
+        if (lstat(path, &st)) {
+            char parent[MAX_PATH]; int found = 0;
+            if (at == 0) snprintf(parent, sizeof parent, ".");
+            else snprintf(parent, sizeof parent, "%.*s", (int)(at > 1 ? at - 1 : 1), path);
+            DIR *d = opendir(parent);
+            for (struct dirent *e; d && (e = readdir(d));)
+                if (strlen(e->d_name) == end - at && !strcasecmp(e->d_name, path + at)) { memcpy(path + at, e->d_name, end - at); found = 1; break; }
+            if (d) closedir(d);
+            if (!found) { path[end] = save; return 0; }
+        }
+        path[end] = save;
+        at = end;
+    }
+    return !lstat(path, &st);
+}
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 #include "save_import.h"
@@ -102,8 +244,11 @@ static int is_dir(const char *p);
 static void fs_roots(void) {
     if (g_rom_root[0]) return;
     const char *env = getenv("STRIKERS_ROMFS"), *user = getenv("STRIKERS_USERDATA");
-    strncpy(g_rom_root, env && env[0] ? env : "..\\romfs", MAX_PATH - 1);
-    strncpy(g_user_root, user && user[0] ? user : "..\\userdata", MAX_PATH - 1);
+    strncpy(g_rom_root, env && env[0] ? env : ".." HS "romfs", MAX_PATH - 1);
+    strncpy(g_user_root, user && user[0] ? user : ".." HS "userdata", MAX_PATH - 1);
+#ifndef _WIN32
+    plat_path(g_rom_root); plat_path(g_user_root);   /* a Windows-style value in the environment still works */
+#endif
     CreateDirectoryA(g_user_root, NULL);
     save_import_apply(g_user_root);                  /* a save brought in from an emulator, before anything mounts */
     mods_init();                                     /* lists the mods that are on, in the log */
@@ -116,17 +261,17 @@ static int exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_
 static void make_parents(const char *path) {             /* creates every missing folder above `path` */
     char tmp[MAX_PATH];
     snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 3; *p; p++) if (*p == '\\') { *p = 0; CreateDirectoryA(tmp, NULL); *p = '\\'; }
+    for (char *p = tmp + 3; *p; p++) if (*p == HS[0]) { *p = 0; CreateDirectoryA(tmp, NULL); *p = HS[0]; }
 }
 static void remove_tree(const char *dir) {
     char pat[MAX_PATH], sub[MAX_PATH];
     WIN32_FIND_DATAA fd;
-    snprintf(pat, sizeof pat, "%s\\*", dir);
+    snprintf(pat, sizeof pat, "%s" HS "*", dir);
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
-            snprintf(sub, sizeof sub, "%s\\%s", dir, fd.cFileName);
+            snprintf(sub, sizeof sub, "%s" HS "%s", dir, fd.cFileName);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(sub);
             else { SetFileAttributesA(sub, FILE_ATTRIBUTE_NORMAL); DeleteFileA(sub); }
         } while (FindNextFileA(h, &fd));
@@ -175,7 +320,12 @@ static uint32_t split_path(const char *guest, Mount **mount, char *rel) {
     *mount = m;
     return 0;
 }
-static void join(char *out, const char *root, const char *rel) { if (rel[0]) snprintf(out, MAX_PATH, "%s\\%s", root, rel); else snprintf(out, MAX_PATH, "%s", root); }
+static void join(char *out, const char *root, const char *rel) {
+    if (rel[0]) snprintf(out, MAX_PATH, "%s" HS "%s", root, rel); else snprintf(out, MAX_PATH, "%s", root);
+#ifndef _WIN32
+    for (char *p = out + strlen(root); *p; p++) if (*p == '\\') *p = '/';   /* rel keeps '\\' separators (tombstones, journal lines) */
+#endif
+}
 /* The host path that currently holds `rel` in the mount's view; returns 0 when it does not exist in the view. */
 static int view_path(Mount *m, const char *rel, char *out) {
     if (m->work[0]) {
@@ -184,6 +334,9 @@ static int view_path(Mount *m, const char *rel, char *out) {
         if (exists(out)) return 1;
     }
     join(out, m->root, rel);
+#ifndef _WIN32
+    if (m->kind == MK_ROM) return exists(out) || fs_ci_resolve(out, strlen(m->root));
+#endif
     return exists(out);
 }
 static int view_parent_is_dir(Mount *m, const char *rel) {
@@ -283,16 +436,36 @@ static int open_mode(HANDLE h, int forget) {             /* mode of an open hand
 
 /* ---- journal: commit and recovery */
 static HANDLE commit_mutex(void) {
+#ifdef _WIN32
     HANDLE mx = CreateMutexA(NULL, FALSE, "strikers_native_save_commit");
     if (mx) WaitForSingleObject(mx, INFINITE);
     return mx;
+#else
+    char path[MAX_PATH];
+    if (snprintf(path, sizeof path, "%s/.save-commit.lock", g_user_root) >= sizeof path) return NULL;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return NULL;
+    int status;
+    do { status = flock(fd, LOCK_EX); } while (status && errno == EINTR);
+    if (!status) return (HANDLE)(intptr_t)(fd + 1);
+    close(fd);
+    return NULL;
+#endif
 }
-static void commit_done(HANDLE mx) { if (mx) { ReleaseMutex(mx); CloseHandle(mx); } }
+static void commit_done(HANDLE mx) {
+    if (!mx) return;
+#ifdef _WIN32
+    ReleaseMutex(mx);
+    CloseHandle(mx);
+#else
+    close((int)(intptr_t)mx - 1);
+#endif
+}
 static int journal_list(FILE *j, const char *work, const char *rel) {     /* every file of the working folder, depth first */
     char dir[MAX_PATH], pat[MAX_PATH], sub[MAX_PATH];
     WIN32_FIND_DATAA fd;
     join(dir, work, rel);
-    snprintf(pat, sizeof pat, "%s\\*", dir);
+    snprintf(pat, sizeof pat, "%s" HS "*", dir);
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
     int ok = 1;
@@ -322,6 +495,7 @@ static void fs_test_boundary(const char *phase) {
 }
 /* Renames the open file `f` (opened with DELETE access) to `dst`, replacing it even while other handles have it open
  * (FILE_RENAME_FLAG_POSIX_SEMANTICS; those handles need FILE_SHARE_DELETE). 0 where the file system or Windows lacks it. */
+#ifdef _WIN32
 static int rename_replace(HANDLE f, const char *dst) {
     struct { DWORD flags; HANDLE root; DWORD len; WCHAR name[MAX_PATH + 1]; } info;    /* FILE_RENAME_INFO with Flags */
     WCHAR wide[MAX_PATH];
@@ -333,6 +507,7 @@ static int rename_replace(HANDLE f, const char *dst) {
     info.len = n * (DWORD)sizeof(WCHAR);
     return SetFileInformationByHandle(f, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, &info, (DWORD)sizeof info) != 0;
 }
+#endif
 /* Applies a decided commit: marker lines are "W <working folder>", "R <committed folder>", then "D rel" (delete),
  * "M rel" (make folder), "F rel" (move file). Every step can be repeated, so a commit interrupted here is finished by
  * running it again. */
@@ -371,7 +546,11 @@ static int journal_apply(const char *marker) {
                  * the commit failed. A POSIX-semantics rename replaces it: every guest handle is opened with
                  * FILE_SHARE_DELETE (fs_OpenFile) and keeps reading the old contents. MoveFileEx remains the fallback
                  * where the file system lacks the POSIX rename (FAT, exFAT, Windows before 10 1607). */
+#ifdef _WIN32
                 int renamed = ok && rename_replace(f, b);
+#else
+                int renamed = ok && rename(staged, b) == 0;     /* POSIX rename replaces the target even while it is open */
+#endif
                 if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
                 if (ok && !renamed) ok = MoveFileExA(staged, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
                 if (!ok) { DWORD err = GetLastError(); DeleteFileA(staged); fclose(j); SetLastError(err); return -2; }
@@ -389,11 +568,15 @@ static int journal_apply(const char *marker) {
     return n;
 }
 static int pid_alive(DWORD pid) {
+#ifndef _WIN32
+    return pid && pid <= INT_MAX && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
+#else
     HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!p) return GetLastError() == ERROR_ACCESS_DENIED;
     int alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
     CloseHandle(p);
     return alive;
+#endif
 }
 /* Before a save-type folder is mounted: finish a commit that was decided but not applied, and drop the working
  * folders and half-written journals of processes that no longer run. */
@@ -401,6 +584,7 @@ static int journal_recover(const char *root) {
     char marker[MAX_PATH], pat[MAX_PATH], path[MAX_PATH];
     WIN32_FIND_DATAA fd;
     HANDLE mx = commit_mutex();
+    if (!mx) return 0;
     snprintf(marker, sizeof marker, "%s.commit", root);
     if (exists(marker)) {
         int n = journal_apply(marker);
@@ -417,7 +601,7 @@ static int journal_recover(const char *root) {
             if (!kind) continue;
             DWORD pid = (DWORD)strtoul(ext + 1, NULL, 10);
             if (!pid || pid == GetCurrentProcessId() || pid_alive(pid)) continue;
-            snprintf(path, sizeof path, "%s\\..\\%s", root, fd.cFileName);
+            snprintf(path, sizeof path, "%s" HS ".." HS "%s", root, fd.cFileName);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(path); else DeleteFileA(path);
             trace_printf("     fs journal: uncommitted %s of process %lu discarded (%s)\n", kind, (unsigned long)pid, fd.cFileName);
         } while (FindNextFileA(h, &fd));
@@ -447,7 +631,7 @@ static uint32_t mount_add(const char *name, int kind, const char *root) {
     return 0;
 }
 
-static void save_dir(char *dir, const char *leaf) { fs_roots(); snprintf(dir, MAX_PATH, "%s\\%s", g_user_root, leaf); }
+static void save_dir(char *dir, const char *leaf) { fs_roots(); snprintf(dir, MAX_PATH, "%s" HS "%s", g_user_root, leaf); }
 /* Save data of the one local user lives in <userdata>\save. It exists once EnsureSaveData has created it;
  * MountSaveData of save data that does not exist fails as on the console. */
 static int save_exists(void) { char dir[MAX_PATH]; save_dir(dir, "save"); return is_dir(dir); }
@@ -494,6 +678,7 @@ static void fs_Commit(Ctx *c) {                          /* (const char *mount n
     for (int i = 0; i < OPEN_MAX; i++)
         if (g_open[i].h && g_open[i].mount == m && (g_open[i].mode & 2)) { fs_unlock(); trace_printf("     fs commit \"%s\": refused, a file is open for writing\n", name); RET(RESULT_WRITE_FILE_OPEN); return; }
     HANDLE mx = commit_mutex();
+    if (!mx) { fs_unlock(); RET(RESULT_GENERIC_FAILURE); return; }
     snprintf(journal, sizeof journal, "%s.journal.%lu", m->root, (unsigned long)GetCurrentProcessId());
     snprintf(marker, sizeof marker, "%s.commit", m->root);
     FILE *j = fopen(journal, "w");
@@ -502,7 +687,11 @@ static void fs_Commit(Ctx *c) {                          /* (const char *mount n
         fprintf(j, "W\t%s\nR\t%s\n", m->work, m->root);
         for (int i = 0; i < m->tomb_n; i++) fprintf(j, "D\t%s\n", m->tomb[i]);
         ok = journal_list(j, m->work, "");
+#ifdef _WIN32
         ok = ok && fflush(j) == 0 && FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(j)));
+#else
+        ok = ok && fflush(j) == 0 && !fsx_fsync(fileno(j));
+#endif
         fclose(j);
     }
     if (ok) fs_test_boundary("prepared");
@@ -533,6 +722,21 @@ static uint32_t romfs_buckets(uint32_t n) {
     return n;
 }
 static void romfs_walk(const char *dir, uint32_t *dirs, uint32_t *files, uint64_t *dir_bytes, uint64_t *file_bytes) {
+#ifndef _WIN32
+    DIR *d = opendir(dir);                    /* names on disk are UTF-8 already */
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char sub[MAX_PATH]; struct stat st;
+        size_t len = strlen(e->d_name);
+        snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name);
+        if (stat(sub, &st)) continue;
+        if (S_ISDIR(st.st_mode)) { (*dirs)++; *dir_bytes += 0x18 + (uint64_t)((len + 3) & ~(size_t)3); romfs_walk(sub, dirs, files, dir_bytes, file_bytes); }
+        else { (*files)++; *file_bytes += 0x20 + (uint64_t)((len + 3) & ~(size_t)3); }
+    }
+    closedir(d);
+    return;
+#else
     wchar_t wpat[MAX_PATH + 4];
     char pat[MAX_PATH + 4], sub[MAX_PATH], utf8[1024];
     WIN32_FIND_DATAW fd;
@@ -552,6 +756,7 @@ static void romfs_walk(const char *dir, uint32_t *dirs, uint32_t *files, uint64_
         } else { (*files)++; *file_bytes += 0x20 + (uint64_t)((len + 3) & ~3); }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+#endif
 }
 static void fs_QueryMountRomCacheSize(Ctx *c) {          /* (size_t *out) */
     uint32_t dirs = 1, files = 0;
@@ -776,8 +981,8 @@ int nnfs_selftest(Ctx *c) {
     remove_tree(t);
     CreateDirectoryA(t, NULL);
     strcpy(g_user_root, t);
-    snprintf(save, sizeof save, "%s\\save", t); CreateDirectoryA(save, NULL);
-    snprintf(a, sizeof a, "%s\\a.bin", save); snprintf(n, sizeof n, "%s\\sub\\new.bin", save);
+    snprintf(save, sizeof save, "%s" HS "save", t); CreateDirectoryA(save, NULL);
+    snprintf(a, sizeof a, "%s" HS "a.bin", save); snprintf(n, sizeof n, "%s" HS "sub" HS "new.bin", save);
     snprintf(work, sizeof work, "%s.work.%lu", save, (unsigned long)GetCurrentProcessId());
     snprintf(marker, sizeof marker, "%s.commit", save); snprintf(journal, sizeof journal, "%s.journal.%lu", save, (unsigned long)GetCurrentProcessId());
     FILE *f = fopen(a, "wb"); if (f) { fputs("committed", f); fclose(f); }
@@ -831,7 +1036,7 @@ int nnfs_selftest(Ctx *c) {
         char dead[MAX_PATH];
         snprintf(dead, sizeof dead, "%s.work.4294967294", save);
         CreateDirectoryA(dead, NULL);
-        snprintf(dead + strlen(dead), 32, "\\a.bin");
+        snprintf(dead + strlen(dead), 32, HS "a.bin");
         f = fopen(dead, "wb"); if (f) { fputs("LOST", f); fclose(f); }
         journal_recover(save);
         dead[strlen(dead) - 6] = 0;
@@ -864,9 +1069,14 @@ static void acc_GetNickname(Ctx *c) {
         char utf8[512] = "";
         if (env && env[0]) snprintf(utf8, sizeof utf8, "%s", env);
         else {
+#ifdef _WIN32
             wchar_t wname[257] = L"";
             DWORD n = 257;
             if (GetUserNameW(wname, &n)) WideCharToMultiByte(CP_UTF8, 0, wname, -1, utf8, sizeof utf8, NULL, NULL);
+#else
+            struct passwd pw, *res = NULL; char pbuf[2048];   /* the account name, as GetUserName gives it */
+            if (!getpwuid_r(getuid(), &pw, pbuf, sizeof pbuf, &res) && res && res->pw_name) snprintf(utf8, sizeof utf8, "%s", res->pw_name);
+#endif
         }
         if (!utf8[0]) strcpy(utf8, "Player");
         size_t len = strlen(utf8);

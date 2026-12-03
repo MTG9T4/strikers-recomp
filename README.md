@@ -1,7 +1,7 @@
 # strikers-recomp
 
 A static recompilation of Mario Strikers: Battle League (Switch, title 010019401051C000, update v393216 / 1.3.2) into a
-native Windows x64 program, following the approach of ssbu-recomp and smo-recomp: the game's AArch64 code is translated to
+native host runtime, following the approach of ssbu-recomp and smo-recomp: the game's AArch64 code is translated to
 C ahead of time, and a host runtime replaces the console's system services, NVN graphics (on Vulkan), audio and input.
 
 ## Features
@@ -68,6 +68,41 @@ programs are not code-signed, so Windows SmartScreen may say it protected your P
 anyway**.
 
 See [docs/PLAYING.md](docs/PLAYING.md): installing, setup, controls, settings, updates and troubleshooting.
+
+## macOS and Linux source builds
+
+The macOS and Linux builds are in development. The build creates a macOS app bundle or a Linux executable.
+Both require the same extracted ExeFS and updated RomFS as the Windows build.
+
+- macOS needs Xcode Command Line Tools and Python 3. The dependency script builds and packages SDL3, Vulkan,
+  MoltenVK and the other host libraries.
+- Linux needs a Vulkan 1.3 driver and development packages. See the package lists in
+  [tools/posix/build_deps.sh](tools/posix/build_deps.sh). Steam Deck and other x86-64 hardware still need gameplay testing.
+
+From this checkout, run:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+bash tools/posix/build_deps.sh
+.venv/bin/python -I scripts/setup.py --exefs "/path/to/ExeFS" --romfs "/path/to/RomFS"
+./scripts/play.sh
+```
+
+On macOS you can also open `build/bin/Strikers.app`. The launchers use `build/play-userdata/` for saves and settings.
+On both systems the renderer is Vulkan, ZeroTier rooms are unavailable, and controller prompts use the game's
+original button labels. On macOS, MoltenVK skips draws that require geometry shaders. This can affect crowds
+and lighting effects.
+
+Run the renderer test before supplying game files:
+
+```sh
+python3 tools/posix/build.py --stub-game
+python3 tools/posix/build.py --smoke
+```
+
+The first command builds the complete host against empty game tables. The second checks SDL, Vulkan and the
+shader compiler. On Linux, use a graphical session or `xvfb-run -a`.
 
 ## Developers
 

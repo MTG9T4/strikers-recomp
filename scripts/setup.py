@@ -28,6 +28,8 @@ Other commands:  --status (what is done)   --steps (list)   --only <step>
 import argparse
 import importlib
 import os
+import platform
+import shutil
 import subprocess
 import sys
 
@@ -38,6 +40,12 @@ import target as T  # noqa: E402
 BUILD = T.BUILD
 PY = sys.executable
 DEPS = os.path.join(REPO, 'deps')
+WINDOWS = os.name == 'nt'
+MACOS = sys.platform == 'darwin'
+HOST_DEPENDENCIES = os.environ.get('STRIKERS_DEPS') or os.path.join(DEPS, 'macos' if MACOS else 'linux')
+HOST_PRODUCT = ('strikers_native.exe' if WINDOWS else
+                'Strikers.app' if MACOS else 'strikers')
+HOST_LINKER = ('lifter', 'build_exe.py') if WINDOWS else ('posix', 'build.py')
 
 
 def tool(*parts):
@@ -57,13 +65,23 @@ def check_deps(a):
         except ImportError:
             print('  missing Python package %s (pip install -r requirements.txt)' % pip)
             ok = False
-    llvm = os.environ.get('LLVM_ROOT', os.path.join(DEPS, 'llvm'))
-    for what, path in (('clang 9 (LLVM_ROOT or deps/llvm)', os.path.join(llvm, 'bin', 'clang.exe')),
-                       ('SDL3 (deps/SDL3)', os.path.join(DEPS, 'SDL3', 'include', 'SDL3', 'SDL.h')),
-                       ('Vulkan headers (deps/Vulkan-Headers)', os.path.join(DEPS, 'Vulkan-Headers', 'include', 'vulkan', 'vulkan.h')),
-                       ('glslang (deps/glslang)', os.path.join(DEPS, 'glslang', 'include', 'glslang', 'Include', 'glslang_c_interface.h'))):
-        found = os.path.exists(path)
-        print('  %-40s %s' % (what, path if found else 'NOT FOUND (python -I scripts/fetch_deps.py)'))
+    if WINDOWS:
+        llvm = os.environ.get('LLVM_ROOT', os.path.join(DEPS, 'llvm'))
+        tools = [('clang 9 (LLVM_ROOT or deps/llvm)', os.path.join(llvm, 'bin', 'clang.exe')),
+                 ('SDL3 (deps/SDL3)', os.path.join(DEPS, 'SDL3', 'include', 'SDL3', 'SDL.h')),
+                 ('Vulkan headers (deps/Vulkan-Headers)', os.path.join(DEPS, 'Vulkan-Headers', 'include', 'vulkan', 'vulkan.h')),
+                 ('glslang (deps/glslang)', os.path.join(DEPS, 'glslang', 'include', 'glslang', 'Include', 'glslang_c_interface.h'))]
+        dependency_help = 'python -I scripts/fetch_deps.py'
+    else:
+        llvm = os.environ.get('LLVM_ROOT')
+        tools = [(name, os.path.join(llvm, 'bin', name) if llvm else shutil.which(name))
+                 for name in ('clang', 'clang++')]
+        tools += [('Vulkan headers', os.path.join(HOST_DEPENDENCIES, 'prefix', 'include', 'vulkan', 'vulkan.h')),
+                  ('Dear ImGui', os.path.join(HOST_DEPENDENCIES, 'src', 'imgui', 'imgui.h'))]
+        dependency_help = 'bash tools/posix/build_deps.sh'
+    for what, path in tools:
+        found = bool(path and os.path.exists(path))
+        print('  %-40s %s' % (what, path if found else 'NOT FOUND (' + dependency_help + ')'))
         ok &= found
     for label, p in (('--exefs', a.exefs), ('--romfs', a.romfs)):
         if p and not os.path.isdir(p):
@@ -100,7 +118,8 @@ STEPS = [
     ('tables', 'gen', None, lambda a: [[PY, '-I', tool('lifter', 'gen_tables.py')]]),
     ('sdk', 'gen/sdklift_gen.c', lambda: exists('gen', 'sdklift_report.txt'),
      lambda a: [[PY, '-I', tool('lifter', 'sdklift.py'), 'gen']]),
-    ('link', 'bin/strikers_native.exe', None, lambda a: [[PY, '-I', tool('lifter', 'build_exe.py')]]),
+    ('link', 'bin/' + HOST_PRODUCT, None,
+     lambda a: [[PY, '-I', tool(*HOST_LINKER)] + ([] if WINDOWS else ['--jobs', str(a.jobs)])]),
     ('check', 'difftest + linkcheck', None,
      lambda a: [[PY, '-I', tool('lifter', 'difftest.py'), 'all'], [PY, '-I', tool('lifter', 'linkcheck.py')]]),
 ]
@@ -119,6 +138,12 @@ def main():
     ap.add_argument('--from', dest='from_step', choices=NAMES)
     ap.add_argument('--check', action='store_true', help='also run the check step at the end')
     a = ap.parse_args()
+
+    if not WINDOWS and (sys.platform not in ('darwin', 'linux') or
+                        platform.machine().lower() not in ('x86_64', 'amd64', 'arm64', 'aarch64')):
+        ap.error('this host requires macOS or Linux on a 64-bit x86 or ARM processor')
+    if a.jobs < 1:
+        ap.error('--jobs must be positive')
 
     if a.steps:
         print('\n'.join(NAMES))
@@ -150,7 +175,7 @@ def main():
             if r.returncode != 0:
                 raise SystemExit('[%s] failed (exit code %d); fix the cause and run setup again, it resumes here' % (name, r.returncode))
     if 'link' in todo:
-        print('\nBuilt: %s' % os.path.relpath(T.build('bin', 'strikers_native.exe'), REPO))
+        print('\nBuilt: %s' % os.path.relpath(T.build('bin', HOST_PRODUCT), REPO))
 
 
 if __name__ == '__main__':

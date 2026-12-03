@@ -9,10 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#ifdef _WIN32
 #include <malloc.h>
+#endif
 #include <string.h>
 #include "plat.h"
+#ifdef _WIN32
 #include <tlhelp32.h>
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 
@@ -131,6 +135,11 @@ void os_set_main_ctx(Ctx *c) { g_main_ctx_os = c; g_main_tid = GetCurrentThreadI
 static void os_yield(void);
 static __declspec(thread) HANDLE t_sleep_timer;      /* audit 06: closed when a guest thread ends (thread_main) */
 static void sleep_ns(int64_t ns) {
+#ifndef _WIN32
+    if (ns <= 0) { os_yield(); return; }
+    struct timespec duration = {ns / 1000000000, ns % 1000000000};
+    while (nanosleep(&duration, &duration) && errno == EINTR) {}
+#else
 #define timer t_sleep_timer
     static __declspec(thread) int no_timer;
     LARGE_INTEGER due;
@@ -162,8 +171,9 @@ static void sleep_ns(int64_t ns) {
         }
         if (ms > asked + 2.0 && InterlockedIncrement(&nl) <= 600) { printf("sleep_log: frame %lld, thread %lu: asked %.3f ms, slept %.3f ms (%s)\n", nvn_front_frame_next(), GetCurrentThreadId(), asked, ms, timer ? "high-resolution timer" : "Sleep"); fflush(stdout); }
     }
-}
 #undef timer
+#endif
+}
 
 /* nn::os thread priorities run from 0 (highest) to 31 (lowest), 16 is the default; the application's main thread
  * starts at the priority of its NPDM (44 - 28 = 16 in nn::os terms). Windows has seven levels per process class:
@@ -200,6 +210,7 @@ static void sleep_ns(int64_t ns) {
  * game alone takes slot 0, the top of the affinity mask: the processors it always had. Before the slots, four test
  * games at once all ran their console cores on the same three processors. STRIKERS_OS_HOST_CPUS=<hexadecimal mask> chooses
  * from those processors instead (and takes no slot). */
+#ifdef _WIN32
 static int g_cc = -1;
 static DWORD_PTR g_cc_core[3];
 static DWORD_PTR g_slot_proc;                           /* the processors the slots are cut from (the process's at start) */
@@ -560,6 +571,18 @@ static void apply_sched(HANDLE h, uint64_t core_mask) {
     SetThreadAffinityMask(h, m ? m : g_cc_core[0]);
     SetThreadPriorityBoost(h, TRUE);
 }
+#else
+static int console_cores(void) { return 0; }
+void host_thread_name(const char *name) { plat_set_thread_name(name); }
+uint64_t os_host_cpu_mask(void) { return 0; }
+void os_pin_host_thread(void) {}
+void os_pin_render_thread(void) {}
+void os_host_sched_stop(void) {}
+static void apply_sched(HANDLE thread, uint64_t mask) {
+    (void)thread; (void)mask;
+    InterlockedIncrement(&g_sched_gen);
+}
+#endif
 /* Audit 04: 18 shares 17's level (BELOW_NORMAL, base 9 in the ABOVE_NORMAL class) instead of 19..31's (LOWEST, 8). 18 is
  * Wwise's audio thread (AK::EventManager, core 2: it appends every AudioOut buffer) and the three InterceptAnimExtractors
  * (one per core). At 8 the audio thread tied every normal thread of every other program and BundleDecompressCore2 (19, same
@@ -628,8 +651,12 @@ void strikers_handle_log(const char *what, const char *detail) {
     static int on = -1;
     if (on < 0) on = getenv("STRIKERS_HANDLE_LOG") && atoi(getenv("STRIKERS_HANDLE_LOG"));
     if (!on) return;
+#ifdef _WIN32
     DWORD n = 0; GetProcessHandleCount(GetCurrentProcess(), &n);
     printf("handles: %lu at %s%s%s (thread %lu)\n", (unsigned long)n, what, detail ? " " : "", detail ? detail : "", GetCurrentThreadId()); fflush(stdout);
+#else
+    (void)what; (void)detail;
+#endif
 }
 static void ctx_retire(Ctx *c) {                      /* the thread that ran c has ended: c and its region go to the next thread */
     AcquireSRWLockExclusive(&g_ctx_lock);
@@ -771,6 +798,7 @@ static void os_StartThread(Ctx *c) {
  * checkpoint: with up to 8 busy programs (11 of 32 processors busy) Windows keeps them off those three processors and
  * the class changes nothing; with every processor busy (30 busy programs) the game in the NORMAL class got 44% of one
  * processor and had not reached play after 120 s, in ABOVE_NORMAL it played at 38-39 fps. */
+#ifdef _WIN32
 static void process_priority(void) {
     const char *e = getenv("STRIKERS_PRIORITY_CLASS");
     if (e && !_stricmp(e, "normal")) { printf("nn::os: process priority class NORMAL (STRIKERS_PRIORITY_CLASS=normal)\n"); return; }
@@ -849,6 +877,11 @@ void os_apply_main_sched(void) {
     apply_sched(GetCurrentThread(), 1ull << OS_DEFAULT_CORE);
     SetThreadPriority(GetCurrentThread(), host_priority(OS_DEFAULT_PRIORITY));
 }
+#else
+void os_apply_main_sched(void) {
+    SetThreadPriority(GetCurrentThread(), host_priority(OS_DEFAULT_PRIORITY));
+}
+#endif
 static void os_WaitThread(Ctx *c) { Obj *o = obj(A0); if (o->thread) WaitForSingleObject(o->thread, INFINITE); }
 static void os_DestroyThread(Ctx *c) {
     Obj *o = obj(A0);
@@ -968,10 +1001,12 @@ static void os_GetThreadCoreMask(Ctx *c) {            /* (int *outIdealCore, Bit
     if (A1) wr64(A1, o->core_mask);
 }
 static void os_GetCurrentCoreNumber(Ctx *c) {
+#ifdef _WIN32
     if (console_cores()) {                                /* the core the thread is on now, as the console answers */
         DWORD_PTR here = (DWORD_PTR)1 << GetCurrentProcessorNumber();
         for (int i = 0; i < 3; i++) if (g_cc_core[i] == here) { RET(i); return; }
     }
+#endif
     RET((int64_t)thread_obj(t_thread)->ideal_core);
 }
 static void os_AvailableCoreMask(Ctx *c) { RET(7); }
@@ -1004,7 +1039,14 @@ static void mtx_lock(Ctx *c) { EnterCriticalSection(&obj(A0)->cs); }
 static void mtx_unlock(Ctx *c) { LeaveCriticalSection(&obj(A0)->cs); }
 static void mtx_trylock(Ctx *c) { RET(TryEnterCriticalSection(&obj(A0)->cs) ? 1 : 0); }
 /* hitch.c (STRIKERS_HITCH): host thread id that owns the guest mutex `key` now, 0 = nobody. Diagnostics only. */
-DWORD os_mutex_owner(uint64_t key) { return key ? (DWORD)(uintptr_t)obj(key)->cs.OwningThread : 0; }
+DWORD os_mutex_owner(uint64_t key) {
+#ifdef _WIN32
+    return key ? (DWORD)(uintptr_t)obj(key)->cs.OwningThread : 0;
+#else
+    (void)key;
+    return 0;
+#endif
+}
 
 /* ---------------------------------------------------------------- events (Event, LightEvent, SystemEvent) */
 /* nn::os::EventClearMode: 0 = ManualClear, 1 = AutoClear */
@@ -1401,7 +1443,9 @@ static void os_ConvertToTick(Ctx *c) { RET((uint64_t)((double)(int64_t)A0 * (dou
 static void os_ConvertToTimeSpan(Ctx *c) { RET((uint64_t)((double)(int64_t)A0 * 1e9 / (double)TICK_HZ)); }
 /* The console fills the buffer from a generator seeded with kernel entropy: unpredictable bytes. Same here, from the
  * system generator (RtlGenRandom). */
+#ifdef _WIN32
 BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG length);
+#endif
 /* Test switch STRIKERS_FIXED_SEED=<n>: the bytes come from a splitmix64 stream seeded with n instead, so
  * that a scripted run sees the same random choices in every run. Each call is logged (first 16). */
 int host_fixed_random(void *buffer, uint64_t size, const char *who, uint64_t lr) {
@@ -1426,7 +1470,12 @@ static void os_GenerateRandomBytes(Ctx *c) {
     if (host_fixed_random(p, A1, "nn::os::GenerateRandomBytes", c->x[30] - 4)) return;
     for (uint64_t done = 0; done < A1;) {
         ULONG n = A1 - done > 0x10000000 ? 0x10000000 : (ULONG)(A1 - done);
-        if (!SystemFunction036(p + done, n)) guest_trap("nn::os::GenerateRandomBytes: the system random generator failed", c->x[30] - 4);
+#ifdef _WIN32
+        if (!SystemFunction036(p + done, n))
+#else
+        if (!plat_random(p + done, n))
+#endif
+            guest_trap("nn::os::GenerateRandomBytes: the system random generator failed", c->x[30] - 4);
         done += n;
     }
 }

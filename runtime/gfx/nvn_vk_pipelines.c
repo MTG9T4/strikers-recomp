@@ -15,7 +15,9 @@
  *     clamp and the sample mask are dynamic state, so the key is (stages, topology class, pass formats, samples, logic op,
  *     sample shading): few keys per pair, which is what makes the prediction possible.
  * One lock (g_sh_lock) guards the stage table, the pipeline table, the signature / pair tables and the job queue. */
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 typedef struct { uint8_t unit, dim, shadow; uint16_t binding; } VSmp;
 typedef struct VStage {
     uint64_t h, hb;                                /* h: this variant (code, constants, canonical key, forced outputs); hb: code and constants only */
@@ -456,7 +458,18 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo, int 
 }
 
 /* ---------------------------------------------------------------- pipelines */
-typedef struct { uint32_t vs, fs, chanmask, sample_mask; int32_t cfmt[8], dfmt; uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, pad[3]; uint8_t blend[8][8]; } PKey;
+typedef struct {
+    uint32_t vs, fs, chanmask, sample_mask;
+    int32_t cfmt[8], dfmt;
+    uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, pad[3];
+    uint8_t blend[8][8];
+#ifndef _WIN32
+    uint32_t binding_count, attribute_count;
+    VkVertexInputBindingDescription bindings[17];
+    uint32_t divisors[17];
+    VkVertexInputAttributeDescription attributes[16];
+#endif
+} PKey;
 static uint64_t pkey_hash(const PKey *k) { return hmix(0xcbf29ce484222325ULL, k, sizeof *k); }      /* the table of pipelines (g_pipes, in memory only) */
 typedef struct Pipe { PKey k; VkPipeline p, p_fast; /* p_fast: the pipeline linked at once, after the optimised one took its place */ VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; VStage *vs, *fs, *gs /* see gs_pipe_get */; volatile LONG state; uint8_t recorded, predicted, used, libbed, lib_how; struct Pipe *next; } Pipe;      /* libbed: linked from libraries (layout and set layouts belong to the pair library); lib_how: 0 the pair library was there, 1 compiled by this build, 2 waited for */      /* state: 0 queued for a worker, 1 being made, 2 made */
 static Pipe *g_pipes[1024];
@@ -524,6 +537,9 @@ static uint32_t pipe_dyn_list(VkDynamicState *dyn) {
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
         VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT};
     uint32_t ndyn = 20;
+#ifndef _WIN32
+    if (!D.has_vids) ndyn--;      /* vertex input is the last entry in base */
+#endif
     memcpy(dyn, base, sizeof base);
     if (D.has_eds3) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
@@ -854,13 +870,26 @@ static VkResult gs_create_guarded(const VkGraphicsPipelineCreateInfo *gi, VkPipe
     static int test = -1;
     if (test < 0) test = getenv("STRIKERS_VK_TEST_GS_FAULT") && atoi(getenv("STRIKERS_VK_TEST_GS_FAULT"));
     *faulted = 0;
+    VkResult result = VK_ERROR_UNKNOWN;
+#ifdef _WIN32
     __try {
-        if (test) { volatile uintptr_t bad = 0x130; *(volatile int *)bad = 0; }      /* TEST ONLY: the driver's fault, read at 0x130 */
-        return vkCreateGraphicsPipelines(V.device, VK_NULL_HANDLE, 1, gi, NULL, out);
+#else
+    PLAT_TRY {
+#endif
+        if (test) { volatile uintptr_t bad = 0x130; *(volatile int *)bad = 0; }
+        result = vkCreateGraphicsPipelines(V.device, VK_NULL_HANDLE, 1, gi, NULL, out);
+#ifdef _WIN32
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        *faulted = 1; *out = VK_NULL_HANDLE;
-        return VK_ERROR_UNKNOWN;
+        *faulted = 1;
+        *out = VK_NULL_HANDLE;
     }
+#else
+    } PLAT_EXCEPT {
+        *faulted = 1;
+        *out = VK_NULL_HANDLE;
+    } PLAT_END
+#endif
+    return result;
 }
 static void gs_fault_note(const Pipe *p) {
     InterlockedExchange(&g_gs_off, 1);
@@ -987,6 +1016,28 @@ static double pipe_build(Pipe *p) {
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gi.pNext = &ri; gi.stageCount = nst; gi.pStages = st; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms;
     gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = p->layout;
+#ifndef _WIN32
+    VkVertexInputBindingDivisorDescriptionEXT divisors[17];
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisor_state = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    if (!D.has_vids) {
+        vi.vertexBindingDescriptionCount = k->binding_count;
+        vi.pVertexBindingDescriptions = k->bindings;
+        vi.vertexAttributeDescriptionCount = k->attribute_count;
+        vi.pVertexAttributeDescriptions = k->attributes;
+        for (uint32_t i = 0; i < k->binding_count; i++) {
+            if (k->divisors[i] <= 1) continue;
+            divisors[divisor_state.vertexBindingDivisorCount++] =
+                (VkVertexInputBindingDivisorDescriptionEXT){k->bindings[i].binding, k->divisors[i]};
+        }
+        if (divisor_state.vertexBindingDivisorCount) {
+            divisor_state.pVertexBindingDivisors = divisors;
+            vi.pNext = &divisor_state;
+        }
+        gi.pVertexInputState = &vi;
+    }
+#endif
     int faulted = 0;
     VkResult r = p->gs ? gs_create_guarded(&gi, &p->p, &faulted) : vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &p->p);
     if (faulted) {                                 /* the driver faulted (gs_create_guarded): no pipeline, its draws are left out */
@@ -1707,7 +1758,9 @@ static int piperec_cmp(const void *a, const void *b) { return memcmp(a, b, sizeo
 static void prewarm_start(void) {
     /* Audit 07: a process created under a debugger has the debug heap unless _NO_DEBUG_HEAP=1 is in its environment: the driver's
      * compiler takes 60 times longer (a first launch 48 minutes instead of under half a minute; docs/audit-07.md). PEB NtGlobalFlag. */
+#ifdef _WIN32
     { unsigned long gf = *(unsigned long *)((char *)__readgsqword(0x60) + 0xBC); if (gf & 0x70) printf("nvn_vk: WARNING: this process has the Windows debug heap (NtGlobalFlag %lx: started by a debugger without _NO_DEBUG_HEAP=1): shaders compile about 60 times slower\n", gf); }
+#endif
     InitializeCriticalSection(&g_sh_lock); InitializeCriticalSection(&g_gpl_lock);
     InitializeConditionVariable(&g_sh_cv); InitializeConditionVariable(&g_jq_cv);
     vk_cache_mkdir(vkc_dir()); vk_cache_mkdir(vkc_file("spv")); vk_cache_mkdir(vkc_file("stage"));

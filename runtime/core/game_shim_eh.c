@@ -14,7 +14,7 @@ extern const int resume_count_main;
 static void (*host_catch_call)(Ctx *, void (*)(Ctx *, uint64_t));
 void nro_catch_call(Ctx *c, void (*body)(Ctx *, uint64_t)) { host_catch_call(c, body); }
 
-__declspec(dllexport) void game_eh_bind(void (*catch_call)(Ctx *, void (*)(Ctx *, uint64_t)), const NroResume **table, int *count) {
+GAME_EXPORT void game_eh_bind(void (*catch_call)(Ctx *, void (*)(Ctx *, uint64_t)), const NroResume **table, int *count) {
     host_catch_call = catch_call;
     *table = resume_table_main;
     *count = resume_count_main;

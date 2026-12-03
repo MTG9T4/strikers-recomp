@@ -6,11 +6,55 @@
  * other modules it asks for, in order. Missing imports trap with their symbol name. */
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
 #include <malloc.h>
+#endif
 #include <math.h>
 #include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
+#ifdef PLAT_POSIX
+#include <signal.h>
+int g_host_argc;                         /* the program's arguments for sdklift_rt.c (Windows has __argc / __argv) */
+char **g_host_argv;
+/* Host stack samples of the main guest thread (STRIKERS_PROF and the time-limit report). Windows suspends the thread
+ * and reads its CONTEXT; here a SIGPROF sent to that thread walks its own frame-pointer chain from the interrupted
+ * registers (hostrt.c host_stack_frames) and hands the return addresses back. */
+static pthread_t g_main_pthread;
+static volatile int g_main_pthread_set;
+static uintptr_t g_sample[400];
+static volatile int g_sample_n, g_sample_done;
+static volatile LONG g_sample_lock;
+static void sample_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)si;
+    int saved = errno;
+    g_sample_n = host_stack_frames(uc, g_sample, 400);
+    __atomic_store_n(&g_sample_done, 1, __ATOMIC_RELEASE);
+    errno = saved;
+}
+static int sample_main_thread(uintptr_t *out, int max) {
+    static int installed;
+    int n = 0;
+    if (!g_main_pthread_set) return 0;
+    while (InterlockedExchange(&g_sample_lock, 1)) Sleep(0);
+    if (!installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = sample_handler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGPROF, &sa, NULL);
+        installed = 1;
+    }
+    g_sample_done = 0;
+    if (!pthread_kill(g_main_pthread, SIGPROF)) {
+        for (ULONGLONG t0 = GetTickCount64(); !__atomic_load_n(&g_sample_done, __ATOMIC_ACQUIRE) && GetTickCount64() - t0 < 200;) YieldProcessor();
+        if (g_sample_done) { n = g_sample_n < max ? g_sample_n : max; memcpy(out, g_sample, (size_t)n * sizeof *out); }
+    }
+    InterlockedExchange(&g_sample_lock, 0);
+    return n;
+}
+#endif
 
 /* entry points and .init_array from build/gen/image.h */
 #define NNINIT_STARTUP GAME_SYM_nninitStartup
@@ -149,9 +193,10 @@ static DWORD WINAPI profiler(LPVOID arg) {
         return 0;
     }
     while (GetTickCount64() < end) {
-        CONTEXT ctx;
         uint64_t chain[64];
         int k = 0;
+#ifdef _WIN32
+        CONTEXT ctx;
         memset(&ctx, 0, sizeof ctx);
         ctx.ContextFlags = CONTEXT_FULL;
         SuspendThread(g_prof_target);
@@ -167,6 +212,14 @@ static DWORD WINAPI profiler(LPVOID arg) {
             if (!ctx.Rip) break;
         }
         ResumeThread(g_prof_target);
+#else
+        uintptr_t fr[400];
+        int nf = sample_main_thread(fr, 400);
+        for (int depth = 0; depth < nf && k < 64; depth++) {
+            uint64_t g = guest_function_of(fr[depth]);
+            if (g && (k == 0 || chain[k - 1] != g)) chain[k++] = g;
+        }
+#endif
         samples++;
         for (int i = 0; i < k; i++) {
             uint64_t callee = chain[i], caller = i + 1 < k ? chain[i + 1] : 0;
@@ -183,6 +236,11 @@ static DWORD WINAPI profiler(LPVOID arg) {
     return 0;
 }
 
+#ifdef _WIN32
+#define PLAT_SEP_NPDM "..\\exefs\\main.npdm"
+#else
+#define PLAT_SEP_NPDM "../exefs/main.npdm"        /* fopen takes no backslashes here */
+#endif
 static size_t main_stack_size_from_npdm(void) {
     const char *ov = getenv("STRIKERS_MAIN_STACK");
     if (ov && strtoull(ov, NULL, 0) >= 0x10000) return (size_t)(strtoull(ov, NULL, 0) + 0xfff) & ~(size_t)0xfff;
@@ -190,7 +248,7 @@ static size_t main_stack_size_from_npdm(void) {
     snprintf(path, sizeof path, "%s", g_elf);
     char *sl = strrchr(path, '/'), *bs = strrchr(path, '\\');
     char *cut = sl > bs ? sl : bs;
-    snprintf(cut ? cut + 1 : path, sizeof path - (size_t)((cut ? cut + 1 : path) - path), "..\\exefs\\main.npdm");   /* build/dump/update/{elf,exefs} */
+    snprintf(cut ? cut + 1 : path, sizeof path - (size_t)((cut ? cut + 1 : path) - path), PLAT_SEP_NPDM);   /* build/dump/update/{elf,exefs} */
     FILE *f = fopen(path, "rb");
     unsigned char h[0x20];
     if (!f || fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "META", 4)) {
@@ -220,6 +278,9 @@ void main_stack_report(void) {
 static DWORD WINAPI guest_main(LPVOID arg) {
     (void)arg;
     static Ctx c;
+#ifdef PLAT_POSIX
+    g_main_pthread = pthread_self(); g_main_pthread_set = 1;
+#endif
     /* the main thread's stack has the size the program's own meta data asks for (main.npdm, META header +0x1c:
      * 0x100000 for this game; read from the file next to the ELF), with no-access pages below and above it, so that an
      * overflow faults as it does on the console instead of running on. Guest frames are the original's (the lifted code
@@ -266,6 +327,9 @@ static DWORD WINAPI guest_main(LPVOID arg) {
 
 void *g_guest_main_handle;
 int main(int argc, char **argv) {
+#ifdef PLAT_POSIX
+    g_host_argc = argc; g_host_argv = argv;
+#endif
     void strikers_bind_game(void); strikers_bind_game();
     g_elf = argc > 1 ? argv[1] : GAME_ELF_DEFAULT;   /* the target's main.elf from the exe's folder (image.h) */
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -276,6 +340,22 @@ int main(int argc, char **argv) {
         if (getenv("STRIKERS_PAD_SELFTEST")) return nnhid_pad_selftest() != 0;
         if ((tool = nnpad_tool(argc, argv)) >= 0) return tool;
     }
+#ifdef PLAT_POSIX
+    if (getenv("STRIKERS_FS_SELFTEST")) {
+        int nnfs_selftest(Ctx *);
+        Ctx ctx = {0};
+        return nnfs_selftest(&ctx) != 0;
+    }
+    if (getenv("STRIKERS_MOVIE_SELFTEST")) {
+        int ffmf_available(void);
+        return !ffmf_available();
+    }
+    const char *vk_selftest = getenv("STRIKERS_VK_SELFTEST");
+    if (vk_selftest && atoi(vk_selftest) > 0) {
+        display_init();
+        return 1;                     /* a successful renderer self-test exits in its present loop */
+    }
+#endif
     /* Real per-image linker boundaries, not 256-byte import-slot stand-ins. */
     import_set_address("__rel_dyn_start", (void *)(GUEST_BASE + GUEST_RELA));
     import_set_address("__rel_dyn_end", (void *)(GUEST_BASE + GUEST_RELA + GUEST_RELASZ));
@@ -338,6 +418,19 @@ int main(int argc, char **argv) {
             /* where is the main host thread really? sample its instruction pointer and unwind */
             for (int s = 0; s < 3; s++) {
                 Sleep(50);
+#ifdef PLAT_POSIX
+                uintptr_t fr[200];
+                int nf = sample_main_thread(fr, 200);
+                printf("  host pc sample %d: pc=%p -> f_%llx |", s, nf ? (void *)fr[0] : NULL, (unsigned long long)(nf ? guest_function_of(fr[0]) : 0));
+                uint64_t lastp = 0;
+                for (int depth = 0, shown = 0; depth < nf && shown < 12; depth++) {
+                    uint64_t g = guest_function_of(fr[depth]);
+                    if (g && g != lastp) { printf(" f_%llx", (unsigned long long)g); shown++; lastp = g; }
+                    else if (!g && depth == 0) printf(" [host %p]", (void *)fr[0]);
+                }
+                printf("\n");
+                continue;
+#else
                 CONTEXT ctx;
                 memset(&ctx, 0, sizeof ctx);
                 ctx.ContextFlags = CONTEXT_FULL;
@@ -358,6 +451,7 @@ int main(int argc, char **argv) {
                 }
                 printf("\n");
                 ResumeThread(t);
+#endif
             }
             for (int s = 0; s < 8; s++) {            /* is it moving? sample a few times */
                 Sleep(37);

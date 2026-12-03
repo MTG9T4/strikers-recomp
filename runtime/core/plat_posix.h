@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <fnmatch.h>
 #include <strings.h>
+#include <wchar.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #define PLAT_MACOS 1
@@ -54,6 +55,7 @@ typedef int32_t HRESULT;   typedef void *HMODULE, *HINSTANCE, *FARPROC_RAW;
 typedef void *HANDLE;
 typedef void (*FARPROC)(void);
 typedef union { struct { DWORD LowPart; LONG HighPart; } u; LONGLONG QuadPart; } LARGE_INTEGER;
+typedef union { struct { DWORD LowPart, HighPart; }; ULONGLONG QuadPart; } ULARGE_INTEGER;
 #ifndef TRUE
 #define TRUE 1
 #define FALSE 0
@@ -94,6 +96,9 @@ typedef union { struct { DWORD LowPart; LONG HighPart; } u; LONGLONG QuadPart; }
 #define stricmp strcasecmp
 #define strnicmp strncasecmp
 #define _strdup strdup
+#define _strtoui64 strtoull
+#define _strtoi64 strtoll
+#define _putenv putenv
 #define _snprintf snprintf
 #define _vsnprintf vsnprintf
 #define _fseeki64 fseeko
@@ -105,6 +110,7 @@ typedef union { struct { DWORD LowPart; LONG HighPart; } u; LONGLONG QuadPart; }
 #define _alloca __builtin_alloca
 #define _aligned_malloc(size, align) plat_aligned_malloc((size), (align))
 #define _aligned_free free
+void *_aligned_realloc(void *ptr, size_t size, size_t align);
 #define fopen_s(fp, name, mode) ((*(fp) = fopen((name), (mode))) ? 0 : errno)
 #define strcpy_s(d, n, s) (snprintf((d), (n), "%s", (s)), 0)
 #define strncpy_s(d, n, s, c) (snprintf((d), (n), "%.*s", (int)(c), (s)), 0)
@@ -190,12 +196,39 @@ typedef struct { void *volatile p; } CONDITION_VARIABLE, *PCONDITION_VARIABLE;
 #define CONDITION_VARIABLE_LOCKMODE_SHARED 1u
 pthread_cond_t *plat_cond(CONDITION_VARIABLE *c);
 static inline void InitializeConditionVariable(CONDITION_VARIABLE *c) { c->p = NULL; }
-static inline void WakeConditionVariable(CONDITION_VARIABLE *c) { pthread_cond_signal(plat_cond(c)); }
-static inline void WakeAllConditionVariable(CONDITION_VARIABLE *c) { pthread_cond_broadcast(plat_cond(c)); }
+/* the wakes take the variable's private mutex (plat_posix.c), so an SRW waiter cannot miss one */
+void WakeConditionVariable(CONDITION_VARIABLE *c);
+void WakeAllConditionVariable(CONDITION_VARIABLE *c);
+/* False on a timeout, with GetLastError() == ERROR_TIMEOUT */
+#define ERROR_TIMEOUT ETIMEDOUT
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE *c, CRITICAL_SECTION *cs, DWORD ms);
 /* An SRW lock is a rwlock, which a pthread condition cannot wait on: the wait releases the lock, waits on the
  * condition with a private mutex and takes the lock again (wakeups are not lost: waiters register under that mutex). */
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *c, SRWLOCK *l, DWORD ms, ULONG flags);
+
+/* ---- one-time initialization */
+#ifndef INIT_ONCE_STATIC_INIT
+typedef struct { volatile LONG state; void *ctx; } INIT_ONCE, *PINIT_ONCE, *LPINIT_ONCE;
+#define INIT_ONCE_STATIC_INIT {0, NULL}
+typedef BOOL (*PINIT_ONCE_FN)(PINIT_ONCE, PVOID, PVOID *);
+/* state 0 not run, 1 running, 2 done (succeeded), 3 failed (tried again by the next caller, as on Windows) */
+static inline BOOL InitOnceExecuteOnce(PINIT_ONCE o, PINIT_ONCE_FN fn, PVOID arg, PVOID *ctx) {
+    for (;;) {
+        LONG s = InterlockedCompareExchange(&o->state, 1, 0);
+        if (s == 0 || (s == 3 && InterlockedCompareExchange(&o->state, 1, 3) == 3)) {
+            void *c = NULL;
+            BOOL ok = fn(o, arg, &c);
+            o->ctx = c;
+            InterlockedExchange(&o->state, ok ? 2 : 3);
+            if (ctx) *ctx = c;
+            return ok;
+        }
+        if (s == 2) { if (ctx) *ctx = o->ctx; return TRUE; }
+        if (s == 3) continue;
+        sched_yield();                                                  /* another thread runs it */
+    }
+}
+#endif
 
 /* ---- time */
 static inline uint64_t plat_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -229,6 +262,8 @@ BOOL GetExitCodeThread(HANDLE t, DWORD *code);
 void ExitThread(DWORD code) __attribute__((noreturn));
 HANDLE GetCurrentThread(void);                 /* a pseudo handle, as on Windows */
 DWORD GetCurrentThreadId(void);
+DWORD GetThreadId(HANDLE thread);
+uint64_t plat_thread_cpu_ns(HANDLE thread);
 DWORD GetCurrentProcessId(void);
 HANDLE GetCurrentProcess(void);
 HRESULT SetThreadDescription(HANDLE t, const wchar_t *name);
@@ -280,6 +315,10 @@ BOOL FlsSetValue(DWORD i, void *v);
 #define PAGE_EXECUTE_READWRITE 0x40u
 #define PAGE_GUARD 0x100u
 typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } MEMORY_BASIC_INFORMATION;
+/* A sparse shared backing store for the host heap and aliases inside reserved ranges. */
+int plat_shared_create(size_t size);
+void *plat_shared_reserve(int fd, size_t size);
+BOOL plat_shared_view(void *address, size_t size, int fd, uint64_t offset);
 void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect);
 BOOL VirtualFree(void *addr, SIZE_T size, DWORD type);
 BOOL VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *old);
@@ -322,10 +361,28 @@ DWORD GetFullPathNameA(LPCSTR path, DWORD n, LPSTR out, LPSTR *file_part);
 DWORD GetTempPathA(DWORD n, LPSTR out);
 typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 typedef struct {
+    WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+} SYSTEMTIME;
+typedef struct {
+    DWORD dwFileAttributes;
+    FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD nFileSizeHigh, nFileSizeLow;
+} WIN32_FILE_ATTRIBUTE_DATA;
+#define GetFileExInfoStandard 0
+BOOL GetFileAttributesExA(LPCSTR path, int level, WIN32_FILE_ATTRIBUTE_DATA *out);
+LONG CompareFileTime(const FILETIME *a, const FILETIME *b);
+void GetSystemTimeAsFileTime(FILETIME *out);
+void GetLocalTime(SYSTEMTIME *out);
+void GetSystemTime(SYSTEMTIME *out);
+BOOL FileTimeToSystemTime(const FILETIME *in, SYSTEMTIME *out);
+BOOL SystemTimeToTzSpecificLocalTime(const void *zone, const SYSTEMTIME *in, SYSTEMTIME *out);
+BOOL plat_random(void *out, size_t size);
+int plat_backtrace(void **frames, int max);
+typedef struct {
     DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
     DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1; char cFileName[MAX_PATH]; char cAlternateFileName[14];
 } WIN32_FIND_DATAA;
-HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA *fd);   /* "dir\\*" or "dir/*.ext" */
+HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA *fd);   /* a folder and a pattern, "dir\\" + "*" or "dir/" + "*.ext" */
 BOOL FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd);
 BOOL FindClose(HANDLE h);
 #define FindFirstFile FindFirstFileA
@@ -333,13 +390,20 @@ BOOL FindClose(HANDLE h);
 #define WIN32_FIND_DATA WIN32_FIND_DATAA
 #define GetFileAttributes GetFileAttributesA
 #define CreateDirectory CreateDirectoryA
+/* _fullpath: absolute and lexically normalised ("." and ".." by name; the file need not exist), '\\' taken as '/'.
+ * Plain functions, not macros, so an area header's own #define of the same name (gfx_posix.h, svc_posix.h) still wins. */
+char *_fullpath(char *out, const char *path, size_t cap);
+/* GetPrivateProfileStringA: [section] key=value, names without case, value trimmed and unquoted; def when absent */
+DWORD GetPrivateProfileStringA(LPCSTR section, LPCSTR key, LPCSTR def, LPSTR out, DWORD cap, LPCSTR file);
 void plat_path(char *p);                       /* in place: '\\' -> '/' */
+BOOL plat_player_executable(void);
 const char *plat_home(void);                    /* the user's home folder */
 const char *plat_data_dir(void);                /* where per-user settings go: ~/Library/Application Support or $XDG_DATA_HOME */
 
 /* ---- strings (UTF-8 <-> wchar_t; on POSIX wchar_t is 32 bits) */
 #define CP_ACP 0u
 #define CP_UTF8 65001u
+#define MB_ERR_INVALID_CHARS 0x8u
 int MultiByteToWideChar(UINT cp, DWORD flags, const char *s, int n, wchar_t *out, int cap);
 int WideCharToMultiByte(UINT cp, DWORD flags, const wchar_t *s, int n, char *out, int cap, const char *def, BOOL *used);
 
@@ -357,6 +421,8 @@ void OutputDebugStringA(LPCSTR s);
 #define MB_ICONWARNING 0x30u
 #define MB_ICONINFORMATION 0x40u
 #define MB_YESNO 4u
+#define MB_SETFOREGROUND 0x10000u
+#define MB_TASKMODAL 0x2000u
 #define IDYES 6
 #define IDNO 7
 #define IDOK 1

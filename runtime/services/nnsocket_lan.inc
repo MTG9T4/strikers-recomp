@@ -2,8 +2,12 @@
  * Strikers bounded datagram descriptors over the Winsock LDN transport.
  * No guest IP is ever passed to Winsock, including numeric DNS results.
  * BSD sockaddr_in/pollfd/option constants are translated explicitly. */
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include "net_compat.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "network_policy.h"
