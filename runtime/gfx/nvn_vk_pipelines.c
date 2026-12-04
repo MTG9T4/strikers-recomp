@@ -103,12 +103,13 @@ static uint64_t hmix(uint64_t h, const void *p, size_t n) {
 }
 /* the cache folder. STRIKERS_VK_CACHE=<folder> (tests: a first run on a cache of one's own, without touching the
  * shared ..\cache\vk); first called on the starting thread, before the workers exist. */
+enum { VK_CACHE_DIR_CAP = 200, VK_CACHE_PATH_CAP = VK_CACHE_DIR_CAP + 64 };
 static const char *vkc_dir(void) {
-    static char d[200];
+    static char d[VK_CACHE_DIR_CAP];
     if (!d[0]) { const char *e = getenv("STRIKERS_VK_CACHE"); snprintf(d, sizeof d, "%s", e && e[0] ? e : "../cache/vk"); }
     return d;
 }
-static const char *vkc_file(const char *name) { static char p[4][260]; static LONG i; char *b = p[InterlockedIncrement(&i) & 3]; snprintf(b, 260, "%s/%s", vkc_dir(), name); return b; }
+static const char *vkc_file(const char *name) { static char p[4][VK_CACHE_PATH_CAP]; static LONG i; char *b = p[InterlockedIncrement(&i) & 3]; snprintf(b, sizeof p[0], "%s/%s", vkc_dir(), name); return b; }
 static void compute_pipe_make(VStage *v);
 static uint64_t g_spv_unused;
 static PFN_vkCmdSetColorBlendEnableEXT vkCmdSetColorBlendEnableEXT;
@@ -152,7 +153,7 @@ static int spv_whole(const uint32_t *w, size_t n) {
     return (w[last] & 0xffff) == 56;               /* OpFunctionEnd */
 }
 static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; NULL when the file is not there */
-    char path[128];
+    char path[VK_CACHE_PATH_CAP];
     VkShaderModule mod = NULL;
     snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)h);
     FILE *fp = fopen(path, "rb");
@@ -180,7 +181,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
             if (InterlockedIncrement(&n) <= 2) printf("nvn_vk: GLSL dump %s: %s\n", dp, f ? "written" : "NOT written");
         }
     }
-    char path[128], log[2000];
+    char path[VK_CACHE_PATH_CAP], log[2000];
     uint32_t *words = NULL;
     size_t count = 0;
     VkShaderModule mod = NULL;
@@ -196,7 +197,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
      * worker's half-written file, kept the half module, and every pipeline of that stage failed with -13 until the game stopped
      * (a07-base1). Two games on one cache folder could meet the same way. */
     snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)h);
-    char tmp[160];
+    char tmp[VK_CACHE_PATH_CAP];
     snprintf(tmp, sizeof tmp, "%s/spv/%016llx.%lx.%lx.tmp", vkc_dir(), (unsigned long long)h, (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
     FILE *fp = fopen(tmp, "wb");
     if (fp) {
@@ -213,7 +214,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
     return mod;
 }
 static int stage_rec_read(int s, uint64_t vh, StageRec *r) {
-    char path[128];
+    char path[VK_CACHE_PATH_CAP];
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.st", vkc_dir(), s, (unsigned long long)vh);
     FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
@@ -298,7 +299,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
     int s = v->stage, done = 0;
     v->gprim = src->gprim;
     v->clip_mode=src->clip_mode;
-    char path[128];
+    char path[VK_CACHE_PATH_CAP];
     StageRec r;
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), s, (unsigned long long)v->hb);
     FILE *fp = fopen(path, "rb");
@@ -1331,7 +1332,7 @@ typedef struct { uint32_t magic, compute; uint64_t vs_h, fs_h; PKey k; } PipeRec
 static PipeRec *g_pw_rec;
 static volatile LONG g_pw_next, g_pw_left;
 static LONG64 g_pw_t0, g_pw_t1;
-static char g_pcache_path[160];
+static char g_pcache_path[VK_CACHE_PATH_CAP];
 static VStage *pw_stage(int s, uint64_t vh) {      /* g_sh_lock held: a variant named by pipes.bin, from its record */
     StageRec r;
     VkShaderModule mod;
@@ -1454,7 +1455,7 @@ static void loading_barrier(LONG64 frame, LONG64 draws) {
  * forced by the fragment stage of the draw) are listed in the code's .var file by the run that first needed them. Here,
  * when the program is handed over (loading), each listed variant is made from its record, so the draw finds it. */
 static void variants_known(const SSrc *src, uint64_t hb) {
-    char path[300];
+    char path[VK_CACHE_PATH_CAP];
     VarRec e[32];
     int n, how;
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), src->stage, (unsigned long long)hb);
@@ -2107,7 +2108,7 @@ static void pcache_save(void) {
         if (vkGetPipelineCacheData(V.device, g_pcache, &n, data) != VK_SUCCESS) { free(data); return; }
     }
     LONG64 t1 = tk();
-    char tmp[176];
+    char tmp[sizeof g_pcache_path + sizeof ".tmp"];
     snprintf(tmp, sizeof tmp, "%s.tmp", g_pcache_path);
     FILE *fp = fopen(tmp, "wb");
     if (fp) { ok = fwrite(data, 1, n, fp) == n; fclose(fp); if (ok) ok = MoveFileExA(tmp, g_pcache_path, MOVEFILE_REPLACE_EXISTING) != 0; }
