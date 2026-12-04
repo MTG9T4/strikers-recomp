@@ -196,7 +196,7 @@ class Build:
             if not os.path.exists(resume) or open(resume).read() != BE.EMPTY_RESUME:
                 open(resume, 'w').write(BE.EMPTY_RESUME)
         shims = [rel(s) for s in MANIFEST['game_dll_sources'] + MANIFEST['game_dll_includes']]
-        if not self.a.force and not newer(self.game_lib, objs + shims + [resume]):
+        if not self.a.force and not newer(self.game_lib, objs + shims + [resume, __file__]):
             print('game library up to date: %s' % self.game_lib)
             return 0
         rsp = os.path.join(self.bin, 'strikers_game.rsp')
@@ -207,7 +207,7 @@ class Build:
         if MACOS:
             cmd += ['-Wl,-install_name,@rpath/' + os.path.basename(self.game_lib), '-mmacosx-version-min=' + MIN_MACOS]
         else:
-            cmd += ['-Wl,-soname,' + os.path.basename(self.game_lib), '-Wl,-z,defs', '-Wl,-Bsymbolic']
+            cmd += ['-Wl,-soname,' + os.path.basename(self.game_lib), '-Wl,-z,defs', '-Wl,-Bsymbolic', '-lm']
         t0 = time.time()
         code, out = run(cmd)
         if code:

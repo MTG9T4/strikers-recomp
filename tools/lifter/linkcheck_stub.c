@@ -15,6 +15,7 @@ void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) { (void)pc; (voi
 void guest_svc(Ctx *c, uint32_t n) { (void)c; (void)n; }
 void stx_diag(Ctx *c, uint64_t a, uint64_t e, uint64_t s, uint64_t v, int bits)
 { (void)c; (void)a; (void)e; (void)s; (void)v; (void)bits; }
+void nro_catch_call(Ctx *c, void (*body)(Ctx *, uint64_t)) { (void)c; (void)body; }
 
 /* exported so the linker keeps the whole table (and with it every lifted function) */
 __declspec(dllexport) const FnEntry *linkcheck_table(void) { return fn_table; }
