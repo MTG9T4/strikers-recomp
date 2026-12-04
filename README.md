@@ -104,6 +104,27 @@ python3 tools/posix/build.py --smoke
 The first command builds the complete host against empty game tables. The second checks SDL, Vulkan and the
 shader compiler. On Linux, use a graphical session or `xvfb-run -a`.
 
+### RecompLauncher packages
+
+The Apple Silicon ZIP and Linux x86-64 tarball, when attached to a release, contain the setup program and
+project source. In RecompLauncher, open Easy Setup and select the 1.3.2 ExeFS and updated RomFS folders. The
+first setup downloads the build dependencies and compiles the game on your computer. Leave free disk space
+for the build and use Python 3.12 or newer. On macOS, install the Xcode Command Line Tools first. On Linux,
+install the compiler and development packages listed in [build_deps.sh](tools/posix/build_deps.sh).
+
+Setup keeps your local game copy under the launcher's data folder for later rebuilds. Saves are kept in
+`userdata/save` within that same folder. Nothing from the game is in the release downloads.
+
+To use the extracted package without RecompLauncher, run one of these commands from its folder. After setup,
+open the app on macOS or run `./strikers-recomp` on Linux.
+
+```sh
+# Apple Silicon Macs
+"./Strikers Recomp.app/Contents/MacOS/StrikersRecomp" --prepare --exefs "/path/to/ExeFS" --romfs "/path/to/RomFS"
+# Linux x86-64
+./strikers-recomp --prepare --exefs "/path/to/ExeFS" --romfs "/path/to/RomFS"
+```
+
 ## Developers
 
 Files taken from ssbu-recomp and smo-recomp name their upstream file and commit in their header. The development notes

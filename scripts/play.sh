@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
-build="$root/build"
+build="${STRIKERS_BUILD_DIR:-$root/build}"
 case "$(uname -s)" in
     Darwin) native="$build/bin/Strikers.app/Contents/MacOS/strikers_native" ;;
     Linux) native="$build/bin/strikers" ;;
