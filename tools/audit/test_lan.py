@@ -1,4 +1,4 @@
-"""Production LDN/socket handlers in independent Windows processes; loopback only.
+"""Production LDN/socket handlers in independent host processes; loopback only.
 
 Build scratch is temporary. Evidence is retained under --out in build/run.
 No game binary, system setting, firewall change, DNS, or public endpoint.
@@ -18,7 +18,10 @@ import uuid
 import sys
 import queue
 import threading
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_runtime import ROOT, msvc_environment
+
+WINDOWS_V023_BUILD = "f3a6c887ce419deb"
 
 
 def worker(dll, log):
@@ -48,13 +51,15 @@ def worker(dll, log):
                 result = lib.test_call(name.encode(), packed)
                 protocol.write(json.dumps((ctypes.c_int64(result).value, lib.test_errno(), {i: b.raw.hex() for i, b in buffers.items()})) + '\n')
         finally:
-            ctypes.CDLL('ucrtbase').fflush(None)
+            ctypes.CDLL('ucrtbase' if os.name == 'nt' else None).fflush(None)
 
 
 class Peer:
     def __init__(self, dll, out, name, port, build=None, interface='127.0.0.1'):
         settings = {'STRIKERS_NETWORK': 'lan',
                     'STRIKERS_LDN_PORT': str(port), 'STRIKERS_LDN_ID': uuid.uuid4().hex[:16]}
+        if os.name != 'nt':
+            settings['STRIKERS_PLAT_NO_WINDOWS'] = '1'
         if interface is not None:
             settings['STRIKERS_LDN_INTERFACE'] = interface
         if build:
@@ -146,20 +151,38 @@ __declspec(dllexport) uint64_t test_call(const char *name,uint64_t *args) {
 }
 __declspec(dllexport) int test_errno(void) {return g_errno;}
 ''')
-        env = msvc_environment()
-        cl = Path(env['VCToolsInstallDir']) / 'bin/Hostx64/x64/cl.exe'
-        dll = temp / 'lan.dll'
-        cmd = [str(cl), '/nologo', '/LD', '/MD', '/O2', '/std:c11', '/W3', '/we4013',
-               '/D_CRT_SECURE_NO_WARNINGS', '/DWIN32_LEAN_AND_MEAN',
-               *['/I' + str(ROOT / p) for p in ('runtime/core', 'runtime/services', 'build/gen')],
-               str(src), '/link', '/OUT:' + str(dll), 'ws2_32.lib']
+        sys.path.insert(0, str(ROOT / 'tools/lifter'))
+        import build_exe
+        build_exe.HOST_GEN = str(temp)
+        build_exe.network_fingerprint()
+
+        if os.name == 'nt':
+            env = msvc_environment()
+            cl = Path(env['VCToolsInstallDir']) / 'bin/Hostx64/x64/cl.exe'
+            dll = temp / 'lan.dll'
+            cmd = [str(cl), '/nologo', '/LD', '/MD', '/O2', '/std:c11', '/W3', '/we4013',
+                   '/D_CRT_SECURE_NO_WARNINGS', '/DWIN32_LEAN_AND_MEAN',
+                   '/I' + str(temp),
+                   *['/I' + str(ROOT / p) for p in ('runtime/core', 'runtime/services', 'build/gen')],
+                   str(src), '/link', '/OUT:' + str(dll), 'ws2_32.lib']
+        else:
+            env = dict(os.environ)
+            macos = sys.platform == 'darwin'
+            deps = Path(env.get('STRIKERS_DEPS') or ROOT / 'deps' / ('macos' if macos else 'linux')) / 'prefix'
+            dll = temp / ('lan.dylib' if macos else 'lan.so')
+            cmd = [env.get('CC', 'clang'), '-O2', '-Werror=implicit-function-declaration', '-shared',
+                   '-fPIC', '-std=gnu11', '-D_GNU_SOURCE', '-pthread',
+                   '-I' + str(temp), *['-I' + str(ROOT / p) for p in ('runtime/core', 'runtime/services', 'build/stub/gen')],
+                   '-I' + str(deps / 'include'), str(src), str(ROOT / 'runtime/core/plat_posix.c'),
+                   '-L' + str(deps / 'lib'), '-Wl,-rpath,' + str(deps / 'lib'), '-lSDL3', '-lcurl']
+            cmd += (['-Wl,-undefined,error'] if macos else ['-Wl,-z,defs', '-ldl']) + ['-o', str(dll)]
         build = subprocess.run(cmd, env=env, cwd=temp, capture_output=True, text=True)
         (out / 'build.log').write_text(build.stdout + build.stderr)
         assert build.returncode == 0, build.stdout + build.stderr
         # Reserve a fresh range; production bind is exclusive and reports exhaustion.
         port = 32000 + int(uuid.uuid4().hex[:4], 16) % 12000
         host = Peer(dll, out, 'host', port); peers.append(host)
-        sta = Peer(dll, out, 'station', port); peers.append(sta)
+        sta = Peer(dll, out, 'station', port, WINDOWS_V023_BUILD); peers.append(sta)
         assert sta.ldn('OpenStation')[0] == 0
         assert scan(sta)[0] == 0
         result['empty_scan'] = 'passed, bounded 600ms'
@@ -181,7 +204,9 @@ __declspec(dllexport) int test_errno(void) {return g_errno;}
         assert host.ldn('SetAdvertiseData', b'advertise', 9)[0] == 0
         count, info = scan(sta); assert count == 1
         assert info[0x26c:0x275] == b'advertise' and info[0x66:0x68] == bytes([8, 1])
-        assert sta.ldn('Connect', info, sec, b'Station' + bytes(41), 7, 0)[0] == 0
+        connect_result = sta.ldn('Connect', info, sec, b'Station' + bytes(41), 7, 0)[0]
+        assert connect_result == 0, f'Windows v0.2.3 fingerprint refused at join ({connect_result:#x})'
+        result['windows_v023_compatibility'] = 'passed, Windows v0.2.3 fingerprint joined the current build'
         r, _, b = sta.ldn('GetNetworkInfo', bytes(0x480)); assert r == 0
         joined = b[0]; assert joined[0x67] == 2
         hip = struct.unpack_from('<I', joined, 0x68)[0]
@@ -302,7 +327,7 @@ __declspec(dllexport) int test_errno(void) {return g_errno;}
             adapter = Peer(dll, out, 'adapter-bind', port, interface=args.adapter_ip); peers.append(adapter)
             assert adapter.ldn('GetState')[0] == 1
             adapter.close()
-            result['adapter_bind_only'] = 'passed selected adapter and exclusive Winsock bind; no AP/scan/packets; see adapter-bind.log'
+            result['adapter_bind_only'] = 'passed selected adapter and exclusive UDP bind; no AP/scan/packets; see adapter-bind.log'
         result['status'] = 'PASS'
     finally:
         for peer in peers:

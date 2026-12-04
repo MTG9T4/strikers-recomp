@@ -161,6 +161,32 @@
     "dyn_syms=(*game_dyn_syms_p)",
     "dyn_sym_count=(*game_dyn_sym_count_p)"
   ],
+  "posix": {
+    "builder": "tools/posix/build.py (macOS, Linux); dependencies from tools/posix/build_deps.sh",
+    "products": {
+      "host": "strikers",
+      "app": "Strikers.app",
+      "game": "libstrikers_game.dylib | libstrikers_game.so",
+      "shader_compiler": "libstrikers_glslang.dylib | libstrikers_glslang.so",
+      "opus": "libopus.0.dylib | libopus.so.0"
+    },
+    "exclude": [],
+    "extra_host_sources": ["runtime/core/plat_posix.c"],
+    "libraries": {
+      "common": ["m", "curl", "png", "z"],
+      "linux": ["dl", "rt", "crypto"],
+      "macos_frameworks": [],
+      "ffmpeg": ["avformat", "avcodec", "swscale", "swresample", "avutil"]
+    },
+    "shader_libraries": [
+      "glslang",
+      "glslang-default-resource-limits",
+      "MachineIndependent",
+      "OSDependent",
+      "GenericCodeGen",
+      "SPIRV"
+    ]
+  },
   "notes": [
     "Do not compile Vulkan fragments separately.",
     "Do not link both game shims or both shader DLL backends.",

@@ -9,7 +9,10 @@
  * Environment switches of the test scripts (STRIKERS_RENDERER, STRIKERS_VK_DEVICE, STRIKERS_VK_PRESENT) win over the file.
  * The strikers_controllers.ini reader of nnpad_sdl.c is built around its device sections and is not reusable here: this file has
  * its own 30-line reader (key = value, ';' or '#' comments, section headers ignored). */
-#include <windows.h>
+#include "plat.h"
+#ifndef _WIN32
+#include "gfx_posix.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +70,11 @@ static const char *const k_default_ini =
 #define GFX_LOW_SCALE 0.5f
 #define GFX_LOW_SCALE_TEXT "0.50"
 static GfxOptions g_opt;
+#ifdef _WIN32
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
+#else
+static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+#endif
 static SRWLOCK g_save_lock = SRWLOCK_INIT;
 
 static void trim(char *s) {
@@ -77,33 +84,36 @@ static void trim(char *s) {
     while (*b == ' ' || *b == '\t') b++;
     if (b != s) memmove(s, b, strlen(b) + 1);
 }
-static void opt_path(char *out) {
+static void opt_path(char *out, size_t cap) {
     const char *e = getenv("STRIKERS_PC_CONFIG"), *c = getenv("STRIKERS_CONFIG");
     if (!e || !e[0]) e = getenv("STRIKERS_GRAPHICS_CONFIG");
-    if ((!e || !e[0]) && (!c || !c[0]) && getenv("STRIKERS_USERDATA")) { snprintf(out, MAX_PATH, "%s/strikers.ini", getenv("STRIKERS_USERDATA")); return; }
+    if ((!e || !e[0]) && (!c || !c[0]) && getenv("STRIKERS_USERDATA")) { snprintf(out, cap, "%s/strikers.ini", getenv("STRIKERS_USERDATA")); return; }
     char tmp[MAX_PATH], exe[MAX_PATH];
-    if (e && e[0]) { snprintf(out, MAX_PATH, "%s", e); return; }
+    if (e && e[0]) { snprintf(out, cap, "%s", e); return; }
     if (c && c[0]) {
         snprintf(tmp, sizeof tmp, "%s", c);
         char *s = strrchr(tmp, '\\'), *s2 = strrchr(tmp, '/');
         if (s2 && (!s || s2 > s)) s = s2;
-        if (s) { *s = 0; snprintf(out, MAX_PATH, "%s\\strikers.ini", tmp); } else snprintf(out, MAX_PATH, "strikers.ini");
+        if (s) { *s = 0; snprintf(out, cap, "%s\\strikers.ini", tmp); } else snprintf(out, cap, "strikers.ini");
         return;
     }
     GetModuleFileNameA(NULL, exe, MAX_PATH);
-    char *s = strrchr(exe, '\\');
+    char *s = strrchr(exe, '\\'), *slash = strrchr(exe, '/');
+    if (slash && (!s || slash > s)) s = slash;
     if (s) *s = 0;
     snprintf(tmp, sizeof tmp, "%s\\..\\config\\strikers.ini", exe);
-    if (!_fullpath(out, tmp, MAX_PATH)) snprintf(out, MAX_PATH, "%s", tmp);
+    if (!_fullpath(out, tmp, cap)) snprintf(out, cap, "%s", tmp);
 }
-static BOOL CALLBACK opt_load(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
-    (void)once; (void)arg; (void)ctx;
+static void opt_load(void) {
     GfxOptions *o = &g_opt;
     int written = 0, unknown = 0, migrated = 0;
     memset(o, 0, sizeof *o);
     snprintf(o->network_mode,sizeof o->network_mode,"internet");
     o->width = 1280; o->height = 720; o->scale = 1.0f; o->window_mode = 0; o->sharpness = 0.2f; o->frame_cap = 60; o->volume = 100; o->pad_layout = -1; o->mouse_menu = 1; o->start_screen = 1; o->speakers = -1; o->fast_forward = 4; o->hdr_paper = 200; o->hdr_peak = 400; pc_default_keys(o->keys);
-    opt_path(o->path);
+    opt_path(o->path, sizeof o->path);
+#ifndef _WIN32
+    plat_path(o->path);
+#endif
     FILE *f = fopen(o->path, "rb");
     if(!f && !getenv("STRIKERS_PC_CONFIG") && !getenv("STRIKERS_GRAPHICS_CONFIG")) {
         char legacy[MAX_PATH];snprintf(legacy,sizeof legacy,"%s",o->path);
@@ -189,10 +199,20 @@ static BOOL CALLBACK opt_load(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
     if (o->scale != 1.0f && (o->scale != 0 && (o->scale < 0.5f || o->scale > 2.0f))) printf("graphics options: resolution_scale=%.2f is outside 0.5 .. 2.0: the nearest of the two is used\n", o->scale);
     if(migrated)printf("graphics options: legacy graphics imported; canonical save %s\n",gfx_options_save(o)?"OK":"FAILED");
     fflush(stdout);
+}
+#ifdef _WIN32
+static BOOL CALLBACK opt_load_once(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
+    (void)once; (void)arg; (void)ctx;
+    opt_load();
     return TRUE;
 }
+#endif
 const GfxOptions *gfx_options(void) {
-    InitOnceExecuteOnce(&g_once, opt_load, NULL, NULL);
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_once, opt_load_once, NULL, NULL);
+#else
+    pthread_once(&g_once, opt_load);
+#endif
     return &g_opt;
 }
 

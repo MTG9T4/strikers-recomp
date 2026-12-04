@@ -3,6 +3,7 @@
  * token; it does not mint Nintendo identities. The local auth server verifies
  * its MAC, audience, principal and expiry. Never log credential/file bytes. */
 #include <time.h>
+#include "svc_posix.h"   /* POSIX: _strtoui64 */
 extern void os_init_event(uint64_t, int);
 extern void os_signal_event(uint64_t);
 typedef struct {uint64_t id;char token[3073];} LocalAccount;

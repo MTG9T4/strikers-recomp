@@ -13,23 +13,38 @@
  * Every text file of a report has the Windows account and PC name taken out of it (report_redact_file), and strikers.ini
  * its private values (report_copy_settings). */
 #define COBJMACROS
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <wincodec.h>
 #include <intrin.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "report_send.h"
+#ifdef _WIN32
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#define SEP "\\"
+#else
+/* macOS and Linux: the screenshot is a PNG and the zip is written here, both with the system's zlib (-lz; Windows uses
+ * WIC and its own tar.exe); processor and OS names come from sysctl / /proc and /etc/os-release. */
+#include <sys/utsname.h>
+#include <time.h>
+#include <zlib.h>
+#ifdef PLAT_MACOS
+#include <sys/sysctl.h>
+#endif
+#define SEP "/"
+#endif
 
 extern const char *fs_user_root(void);
 
 static void own_folder(char *out, size_t n) {
     DWORD got = GetModuleFileNameA(NULL, out, (DWORD)n);
     if (!got || got >= n) { snprintf(out, n, "."); return; }
-    char *slash = strrchr(out, '\\'); if (slash) *slash = 0;
+    char *slash = strrchr(out, SEP[0]); if (slash) *slash = 0;
 }
 
 static void read_small(const char *path, char *out, size_t n) {
@@ -41,7 +56,7 @@ static void read_small(const char *path, char *out, size_t n) {
 
 static void release_version(char *out, size_t n) {
     char path[MAX_PATH]; own_folder(path, sizeof path);
-    strncat(path, "\\release-manifest.json", sizeof path - strlen(path) - 1);
+    strncat(path, SEP "release-manifest.json", sizeof path - strlen(path) - 1);
     snprintf(out, n, "(no release list)");
     FILE *f = fopen(path, "rb"); if (!f) return;
     static char buf[1 << 20]; size_t got = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[got] = 0;
@@ -51,6 +66,7 @@ static void release_version(char *out, size_t n) {
     snprintf(out, n, "%.*s", (int)(e - k - 1), k + 1);
 }
 
+#ifdef _WIN32
 static void cpu_name(char *out, size_t n) {
     int r[12] = {0};
     __cpuid(r, 0x80000000);
@@ -68,18 +84,69 @@ static void windows_build(char *out, size_t n) {
     if (!get || get(&v)) { snprintf(out, n, "Windows (unknown build)"); return; }
     snprintf(out, n, "Windows %s build %lu", v.dwBuildNumber >= 22000 ? "11" : "10", (unsigned long)v.dwBuildNumber);
 }
+#define os_name windows_build
+static unsigned logical_processors(void) { return (unsigned)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
+#else
+static void cpu_name(char *out, size_t n) {
+    snprintf(out, n, "(unknown processor)");
+#ifdef PLAT_MACOS
+    char b[128]; size_t len = sizeof b;
+    if (!sysctlbyname("machdep.cpu.brand_string", b, &len, NULL, 0) && len > 1) { b[sizeof b - 1] = 0; snprintf(out, n, "%s", b); }
+#else
+    /* x86: "model name"; arm64 kernels often have none: "Hardware" / "Model", else the implementer and part numbers */
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    char line[256], impl[32] = "", part[32] = "";
+    int found = 0;
+    if (!f) return;
+    while (!found && fgets(line, sizeof line, f)) {
+        char *colon = strchr(line, ':'); if (!colon) continue;
+        char *v = colon + 1; while (*v == ' ' || *v == '\t') v++;
+        v[strcspn(v, "\r\n")] = 0;
+        if (!strncmp(line, "model name", 10) || !strncmp(line, "Hardware", 8) || !strncmp(line, "Model", 5)) { if (*v) { snprintf(out, n, "%s", v); found = 1; } }
+        else if (!strncmp(line, "CPU implementer", 15) && !impl[0]) snprintf(impl, sizeof impl, "%s", v);
+        else if (!strncmp(line, "CPU part", 8) && !part[0]) snprintf(part, sizeof part, "%s", v);
+    }
+    fclose(f);
+    if (!found && impl[0]) snprintf(out, n, "ARM processor (implementer %s part %s)", impl, part);
+#endif
+}
+static void os_name(char *out, size_t n) {
+    struct utsname u;
+    int have_u = !uname(&u);
+#ifdef PLAT_MACOS
+    char ver[32] = "", build[32] = ""; size_t a = sizeof ver, b = sizeof build;
+    sysctlbyname("kern.osproductversion", ver, &a, NULL, 0); sysctlbyname("kern.osversion", build, &b, NULL, 0);
+    ver[sizeof ver - 1] = build[sizeof build - 1] = 0;
+    snprintf(out, n, "macOS %s build %s%s%s", ver[0] ? ver : "(unknown)", build[0] ? build : "?", have_u ? " " : "", have_u ? u.machine : "");
+#else
+    char pretty[96] = "Linux";
+    FILE *f = fopen("/etc/os-release", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "PRETTY_NAME=", 12)) {
+            char *v = line + 12; v[strcspn(v, "\r\n")] = 0;
+            size_t l = strlen(v); if (l >= 2 && v[0] == '"' && v[l - 1] == '"') { v[l - 1] = 0; v++; }
+            snprintf(pretty, sizeof pretty, "%s", v); break;
+        }
+        fclose(f);
+    }
+    snprintf(out, n, "%s, kernel %s %s", pretty, have_u ? u.release : "?", have_u ? u.machine : "");
+#endif
+}
+static unsigned logical_processors(void) { long c = sysconf(_SC_NPROCESSORS_ONLN); return c > 0 ? (unsigned)c : 1; }
+#endif
 
 void system_summary(char *out, size_t n) {
-    char version[32], level[32], cpu[64], win[48], folder[MAX_PATH], path[MAX_PATH];
+    char version[32], level[32], cpu[64], win[96], folder[MAX_PATH], path[MAX_PATH];
     release_version(version, sizeof version);
     own_folder(folder, sizeof folder);
-    snprintf(path, sizeof path, "%s\\build\\cpu-level.txt", folder);
+    snprintf(path, sizeof path, "%s" SEP "build" SEP "cpu-level.txt", folder);
     read_small(path, level, sizeof level);
     cpu_name(cpu, sizeof cpu);
-    windows_build(win, sizeof win);
+    os_name(win, sizeof win);
     MEMORYSTATUSEX m; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m);
     snprintf(out, n, "Strikers Recomp %s | game code for %s | %s | %s, %lu logical processors | %.0f GB memory | folder %s",
-             version, level[0] ? level : "(no cpu-level.txt)", win, cpu, (unsigned long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),
+             version, level[0] ? level : "(no cpu-level.txt)", win, cpu, (unsigned long)logical_processors(),
              (double)m.ullTotalPhys / (1024.0 * 1024 * 1024), folder);
 }
 
@@ -127,6 +194,8 @@ void bug_report_frame(const unsigned char *rgba, int w, int h) {
     SetEvent(g_frame_ready);
 }
 
+#ifdef _WIN32
+#define SHOT_NAME "screenshot.jpg"
 static int write_jpeg(const char *path, const unsigned char *rgba, int w, int h) {
     int ow = w, oh = h;
     if (ow > 1920) { oh = (int)((long long)h * 1920 / w); ow = 1920; }
@@ -165,9 +234,81 @@ static int write_jpeg(const char *path, const unsigned char *rgba, int w, int h)
     free(bgr);
     return ok;
 }
+#else
+/* PNG (8-bit RGB, zlib), box-filtered to at most 1920 wide like the JPEG on Windows. Each row takes the filter
+ * (none, sub, up, paeth) with the smallest sum of magnitudes, the usual heuristic: a game frame packs to 1-3 MB. */
+#define SHOT_NAME "screenshot.png"
+static void be32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+static int png_chunk(FILE *f, const char *type, const unsigned char *data, uint32_t n) {
+    unsigned char h[8]; be32(h, n); memcpy(h + 4, type, 4);
+    uLong crc = crc32(0, (const Bytef *)type, 4);
+    if (n) crc = crc32(crc, data, n);
+    unsigned char c[4]; be32(c, (uint32_t)crc);
+    return fwrite(h, 1, 8, f) == 8 && (!n || fwrite(data, 1, n, f) == n) && fwrite(c, 1, 4, f) == 4;
+}
+static int write_jpeg(const char *path, const unsigned char *rgba, int w, int h) {
+    int ow = w, oh = h;
+    if (ow > 1920) { oh = (int)((long long)h * 1920 / w); ow = 1920; }
+    size_t stride = (size_t)ow * 3;
+    unsigned char *rgb = malloc(stride * oh), *raw = malloc((stride + 1) * oh), *cand = malloc(stride * 4);
+    int ok = 0;
+    if (!rgb || !raw || !cand) goto done;
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x++) {
+            int x0 = (int)((long long)x * w / ow), x1 = (int)((long long)(x + 1) * w / ow), y0 = (int)((long long)y * h / oh), y1 = (int)((long long)(y + 1) * h / oh);
+            if (x1 <= x0) x1 = x0 + 1; if (y1 <= y0) y1 = y0 + 1;
+            unsigned r = 0, g = 0, b = 0, c = 0;
+            for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) { const unsigned char *s = rgba + ((size_t)yy * w + xx) * 4; r += s[0]; g += s[1]; b += s[2]; c++; }
+            unsigned char *d = rgb + (size_t)y * stride + (size_t)x * 3; d[0] = (unsigned char)(r / c); d[1] = (unsigned char)(g / c); d[2] = (unsigned char)(b / c);
+        }
+    for (int y = 0; y < oh; y++) {
+        const unsigned char *row = rgb + (size_t)y * stride, *up = y ? row - stride : NULL;
+        unsigned long best_sum = ~0ul; int best = 0;
+        for (int ft = 0; ft < 4; ft++) {
+            unsigned char *o = cand + (size_t)ft * stride; unsigned long sum = 0;
+            for (size_t i = 0; i < stride; i++) {
+                int a = i >= 3 ? row[i - 3] : 0, b = up ? up[i] : 0, c = i >= 3 && up ? up[i - 3] : 0, pr;
+                if (ft == 0) pr = 0; else if (ft == 1) pr = a; else if (ft == 2) pr = b;
+                else { int pp = a + b - c, pa = abs(pp - a), pb = abs(pp - b), pc = abs(pp - c); pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+                o[i] = (unsigned char)(row[i] - pr); sum += o[i] < 128 ? o[i] : 256 - o[i];
+            }
+            if (sum < best_sum) { best_sum = sum; best = ft; }
+        }
+        raw[(size_t)y * (stride + 1)] = (unsigned char)(best == 3 ? 4 : best);   /* PNG filter numbers: 0 none, 1 sub, 2 up, 4 paeth */
+        memcpy(raw + (size_t)y * (stride + 1) + 1, cand + (size_t)best * stride, stride);
+    }
+    {
+        uLongf zn = compressBound((uLong)((stride + 1) * oh));
+        unsigned char *z = malloc(zn);
+        FILE *f = z ? fopen(path, "wb") : NULL;
+        if (f && compress2(z, &zn, raw, (uLong)((stride + 1) * oh), 6) == Z_OK) {
+            unsigned char ihdr[13]; be32(ihdr, (uint32_t)ow); be32(ihdr + 4, (uint32_t)oh);
+            ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;     /* 8 bits, RGB, deflate, adaptive filters, no interlace */
+            ok = fwrite("\x89PNG\r\n\x1a\n", 1, 8, f) == 8 && png_chunk(f, "IHDR", ihdr, 13) && png_chunk(f, "IDAT", z, (uint32_t)zn) && png_chunk(f, "IEND", NULL, 0);
+        }
+        if (f && fclose(f)) ok = 0;
+        if (f && !ok) remove(path);
+        free(z);
+    }
+done:
+    free(rgb); free(raw); free(cand);
+    return ok;
+}
+#endif
 
 /* A copy that the game may still be writing to (the log): read with every share mode, written whole. */
 static int copy_shared(const char *from, const char *to) {
+#ifndef _WIN32
+    FILE *in = fopen(from, "rb");               /* POSIX has no share modes: a file being written is readable as it is */
+    if (!in) return 0;
+    FILE *out = fopen(to, "wb");
+    if (!out) { fclose(in); return 0; }
+    static char pbuf[1 << 16]; size_t pg; int pok = 1;
+    while ((pg = fread(pbuf, 1, sizeof pbuf, in)) > 0) if (fwrite(pbuf, 1, pg, out) != pg) { pok = 0; break; }
+    if (ferror(in)) pok = 0;
+    fclose(in); if (fclose(out)) pok = 0;
+    return pok;
+#else
     HANDLE in = CreateFileA(from, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (in == INVALID_HANDLE_VALUE) return 0;
     HANDLE out = CreateFileA(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -176,10 +317,28 @@ static int copy_shared(const char *from, const char *to) {
     while (ReadFile(in, buf, sizeof buf, &got, NULL) && got) if (!WriteFile(out, buf, got, &put, NULL) || put != got) { ok = 0; break; }
     CloseHandle(in); CloseHandle(out);
     return ok;
+#endif
 }
 
 /* The newest file matching pattern in dir; its age in hours (or -1 with none). */
 static double newest(const char *dir, const char *pattern, char *out, size_t n) {
+#ifndef _WIN32
+    DIR *d = opendir(dir);
+    time_t best = 0;
+    out[0] = 0;
+    if (!d) return -1;
+    for (struct dirent *e; (e = readdir(d));) {
+        char full[MAX_PATH]; struct stat st;
+        if (fnmatch(pattern, e->d_name, FNM_CASEFOLD)) continue;
+        snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        if (stat(full, &st) || S_ISDIR(st.st_mode)) continue;
+        if (!out[0] || st.st_mtime > best) { best = st.st_mtime; snprintf(out, n, "%s", full); }
+    }
+    closedir(d);
+    if (!out[0]) return -1;
+    time_t now = time(NULL);
+    return now > best ? (double)(now - best) / 3600.0 : 0;
+#else
     char find[MAX_PATH]; WIN32_FIND_DATAA d; FILETIME best = {0, 0};
     out[0] = 0;
     snprintf(find, sizeof find, "%s\\%s", dir, pattern);
@@ -193,13 +352,14 @@ static double newest(const char *dir, const char *pattern, char *out, size_t n) 
     FILETIME now; GetSystemTimeAsFileTime(&now);
     ULARGE_INTEGER a, b; a.LowPart = now.dwLowDateTime; a.HighPart = now.dwHighDateTime; b.LowPart = best.dwLowDateTime; b.HighPart = best.dwHighDateTime;
     return a.QuadPart > b.QuadPart ? (double)(a.QuadPart - b.QuadPart) / 36e9 : 0;
+#endif
 }
 
 /* strikers.ini: the file the launcher names, else the one beside the game. */
 static void settings_path(char *out, size_t n) {
     const char *p = getenv("STRIKERS_PC_CONFIG");
     if (p && *p) { snprintf(out, n, "%s", p); return; }
-    own_folder(out, n); strncat(out, "\\strikers.ini", n - strlen(out) - 1);
+    own_folder(out, n); strncat(out, SEP "strikers.ini", n - strlen(out) - 1);
 }
 
 /* What the next report does (set before its worker starts; one report at a time). */
@@ -209,7 +369,7 @@ static char g_send_message[400];
 
 /* A crash report from the last two days (F1's "Include the last crash report" starts ticked). */
 int bug_report_recent_crash(void) {
-    char crashes[MAX_PATH], found[MAX_PATH]; snprintf(crashes, sizeof crashes, "%s\\crashes", fs_user_root());
+    char crashes[MAX_PATH], found[MAX_PATH]; snprintf(crashes, sizeof crashes, "%s" SEP "crashes", fs_user_root());
     double age = newest(crashes, "*.txt", found, sizeof found);
     return age >= 0 && age < 48;
 }
@@ -222,55 +382,133 @@ static void json_escaped(FILE *f, const char *s) {
     }
 }
 
+#ifndef _WIN32
+/* The report folder as <name>.zip, entries "<name>/<file>" as tar -a writes them on Windows: deflated (raw deflate,
+ * zlib), stored when that does not help; UTF-8 names. Every file of a report is at most a few tens of MB. */
+static void le16(FILE *f, unsigned v) { fputc((int)(v & 255), f); fputc((int)((v >> 8) & 255), f); }
+static void le32(FILE *f, uint32_t v) { le16(f, v & 0xffff); le16(f, v >> 16); }
+static int zip_folder(const char *dir, const char *prefix, const char *zip_path) {
+    struct { char name[160]; uint32_t crc, csize, usize, offset; unsigned method, time, date; } ent[64];
+    int count = 0, ok = 1;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    FILE *z = fopen(zip_path, "wb");
+    if (!z) { closedir(d); return 0; }
+    for (struct dirent *e; ok && count < 64 && (e = readdir(d));) {
+        char full[MAX_PATH]; struct stat st;
+        snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        if (e->d_name[0] == '.' || stat(full, &st) || !S_ISREG(st.st_mode)) continue;
+        FILE *in = fopen(full, "rb");
+        if (!in) continue;
+        size_t size = (size_t)st.st_size;
+        unsigned char *data = malloc(size ? size : 1);
+        size_t got = data ? fread(data, 1, size, in) : 0;
+        fclose(in);
+        if (!data || got != size) { free(data); ok = 0; break; }
+        uLong bound = compressBound((uLong)size) + 64;
+        unsigned char *packed = malloc(bound);
+        z_stream zs; memset(&zs, 0, sizeof zs);
+        size_t psize = 0;
+        if (packed && deflateInit2(&zs, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
+            zs.next_in = data; zs.avail_in = (uInt)size; zs.next_out = packed; zs.avail_out = (uInt)bound;
+            if (deflate(&zs, Z_FINISH) == Z_STREAM_END) psize = zs.total_out;
+            deflateEnd(&zs);
+        }
+        int deflated = psize && psize < size;
+        struct tm lt; localtime_r(&st.st_mtime, &lt);
+        snprintf(ent[count].name, sizeof ent[count].name, "%s/%s", prefix, e->d_name);
+        ent[count].crc = (uint32_t)crc32(crc32(0, NULL, 0), data, (uInt)size);
+        ent[count].usize = (uint32_t)size; ent[count].csize = (uint32_t)(deflated ? psize : size);
+        ent[count].method = deflated ? 8 : 0;
+        ent[count].time = (unsigned)(lt.tm_hour << 11 | lt.tm_min << 5 | lt.tm_sec / 2);
+        ent[count].date = (unsigned)((lt.tm_year > 80 ? lt.tm_year - 80 : 0) << 9 | (lt.tm_mon + 1) << 5 | lt.tm_mday);
+        ent[count].offset = (uint32_t)ftell(z);
+        le32(z, 0x04034b50u); le16(z, 20); le16(z, 0x0800); le16(z, ent[count].method); le16(z, ent[count].time); le16(z, ent[count].date);
+        le32(z, ent[count].crc); le32(z, ent[count].csize); le32(z, ent[count].usize); le16(z, (unsigned)strlen(ent[count].name)); le16(z, 0);
+        fwrite(ent[count].name, 1, strlen(ent[count].name), z);
+        if (fwrite(deflated ? packed : data, 1, ent[count].csize, z) != ent[count].csize) ok = 0;
+        free(packed); free(data);
+        count++;
+    }
+    closedir(d);
+    uint32_t cd = (uint32_t)ftell(z);
+    for (int i = 0; i < count; i++) {
+        le32(z, 0x02014b50u); le16(z, 3u << 8 | 20); le16(z, 20); le16(z, 0x0800); le16(z, ent[i].method); le16(z, ent[i].time); le16(z, ent[i].date);
+        le32(z, ent[i].crc); le32(z, ent[i].csize); le32(z, ent[i].usize); le16(z, (unsigned)strlen(ent[i].name)); le16(z, 0); le16(z, 0);
+        le16(z, 0); le16(z, 0); le32(z, 0100644u << 16); le32(z, ent[i].offset);
+        fwrite(ent[i].name, 1, strlen(ent[i].name), z);
+    }
+    uint32_t cd_end = (uint32_t)ftell(z);
+    le32(z, 0x06054b50u); le16(z, 0); le16(z, 0); le16(z, (unsigned)count); le16(z, (unsigned)count); le32(z, cd_end - cd); le32(z, cd); le16(z, 0);
+    if (ferror(z)) ok = 0;
+    if (fclose(z)) ok = 0;
+    if (!ok || !count) remove(zip_path);
+    return ok && count;
+}
+#endif
+
 static DWORD WINAPI report_worker(void *unused) {
     (void)unused;
     if (g_job.screenshot) WaitForSingleObject(g_frame_ready, 2000);
     InterlockedExchange(&g_state, 2);
     const char *user = fs_user_root();
     char reports[MAX_PATH], dir[MAX_PATH], zip[MAX_PATH], path[MAX_PATH], from[MAX_PATH], ini[MAX_PATH], name[64];
+#ifdef _WIN32
     SYSTEMTIME t; GetLocalTime(&t);
+#else
+    struct { unsigned wYear, wMonth, wDay, wHour, wMinute, wSecond; } t;
+    { time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
+      t.wYear = (unsigned)lt.tm_year + 1900; t.wMonth = (unsigned)lt.tm_mon + 1; t.wDay = (unsigned)lt.tm_mday;
+      t.wHour = (unsigned)lt.tm_hour; t.wMinute = (unsigned)lt.tm_min; t.wSecond = (unsigned)lt.tm_sec; }
+#endif
     snprintf(name, sizeof name, "report-%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    snprintf(reports, sizeof reports, "%s\\reports", user); CreateDirectoryA(reports, NULL);
-    snprintf(dir, sizeof dir, "%s\\%s", reports, name); CreateDirectoryA(dir, NULL);
+    snprintf(reports, sizeof reports, "%s" SEP "reports", user); CreateDirectoryA(reports, NULL);
+    snprintf(dir, sizeof dir, "%s" SEP "%s", reports, name); CreateDirectoryA(dir, NULL);
     settings_path(ini, sizeof ini);
     int picture = 0;
-    if (g_px) { if (g_job.screenshot) { snprintf(path, sizeof path, "%s\\screenshot.jpg", dir); picture = write_jpeg(path, g_px, g_w, g_h); } free(g_px); g_px = NULL; }
+    if (g_px) { if (g_job.screenshot) { snprintf(path, sizeof path, "%s" SEP SHOT_NAME, dir); picture = write_jpeg(path, g_px, g_w, g_h); } free(g_px); g_px = NULL; }
     char summary[700]; system_summary(summary, sizeof summary);
-    snprintf(path, sizeof path, "%s\\system.txt", dir);
+    snprintf(path, sizeof path, "%s" SEP "system.txt", dir);
     FILE *f = fopen(path, "wb");
     if (f) {
         fprintf(f, "%s\r\nReport made %04u-%02u-%02u %02u:%02u:%02u with %s%s.\r\n", summary, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
                 g_job.send ? "F1 > Report" : "F9", picture ? "" : g_job.screenshot ? " (no screenshot: the game was not drawing)" : " (no screenshot)");
         fclose(f);
     }
-    snprintf(path, sizeof path, "%s\\report.json", dir);
+    snprintf(path, sizeof path, "%s" SEP "report.json", dir);
     if ((f = fopen(path, "wb"))) {
         fprintf(f, "{\"kind\":\"%s\",\"made\":\"%04u-%02u-%02uT%02u:%02u:%02u\",\"description\":\"", g_job.kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
         json_escaped(f, g_job.description); fputs("\"}\r\n", f); fclose(f);
     }
     static const char *const texts[] = {"last-game.log", "previous-game.log", "controllers.ini"};
     for (int i = 0; i < 3; i++) {
-        snprintf(from, sizeof from, "%s\\%s", user, texts[i]); snprintf(path, sizeof path, "%s\\%s", dir, texts[i]);
+        snprintf(from, sizeof from, "%s" SEP "%s", user, texts[i]); snprintf(path, sizeof path, "%s" SEP "%s", dir, texts[i]);
         if (copy_shared(from, path)) report_redact_file(path, 16u << 20);
     }
-    snprintf(path, sizeof path, "%s\\strikers.ini", dir);
+#ifndef _WIN32
+    snprintf(from, sizeof from, "%s/strikers_controllers.ini", user);
+    snprintf(path, sizeof path, "%s/controllers.ini", dir);
+    if (copy_shared(from, path)) report_redact_file(path, 16u << 20);
+#endif
+    snprintf(path, sizeof path, "%s" SEP "strikers.ini", dir);
     if (report_copy_settings(ini, path)) report_redact_file(path, 0);
-    snprintf(path, sizeof path, "%s\\system.txt", dir); report_redact_file(path, 0);
+    snprintf(path, sizeof path, "%s" SEP "system.txt", dir); report_redact_file(path, 0);
     if (g_job.crash) {    /* the newest crash: its .txt (redacted) and the .dmp of the same name */
-        char crashes[MAX_PATH]; snprintf(crashes, sizeof crashes, "%s\\crashes", user);
+        char crashes[MAX_PATH]; snprintf(crashes, sizeof crashes, "%s" SEP "crashes", user);
         if (newest(crashes, "*.txt", from, sizeof from) >= 0) {
-            const char *leaf = strrchr(from, '\\'); leaf = leaf ? leaf + 1 : "crash.txt";
-            snprintf(path, sizeof path, "%s\\%s", dir, leaf);
+            const char *leaf = strrchr(from, SEP[0]); leaf = leaf ? leaf + 1 : "crash.txt";
+            snprintf(path, sizeof path, "%s" SEP "%s", dir, leaf);
             if (copy_shared(from, path)) report_redact_file(path, 0);
             size_t fl = strlen(from), pl = strlen(path);
             if (fl > 4 && pl > 4) { memcpy(from + fl - 4, ".dmp", 4); memcpy(path + pl - 4, ".dmp", 4); copy_shared(from, path); }
         }
     }
     ReportInfo info; memset(&info, 0, sizeof info);
-    snprintf(path, sizeof path, "%s\\last-game.log", dir); report_info_from_log(path, &info);
+    snprintf(path, sizeof path, "%s" SEP "last-game.log", dir); report_info_from_log(path, &info);
     snprintf(info.kind, sizeof info.kind, "%s", g_job.kind); snprintf(info.description, sizeof info.description, "%s", g_job.description);
     /* one file to send: Windows' own tar writes zip archives (-a picks the format from the name) */
-    snprintf(zip, sizeof zip, "%s\\%s.zip", reports, name);
+    snprintf(zip, sizeof zip, "%s" SEP "%s.zip", reports, name);
+#ifdef _WIN32
     char tar[MAX_PATH], cmd[3 * MAX_PATH];
     GetSystemDirectoryA(tar, sizeof tar); strncat(tar, "\\tar.exe", sizeof tar - strlen(tar) - 1);
     snprintf(cmd, sizeof cmd, "\"%s\" -a -c -f \"%s.zip\" \"%s\"", tar, name, name);
@@ -279,18 +517,21 @@ static DWORD WINAPI report_worker(void *unused) {
     if (CreateProcessA(tar, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, reports, &si, &p)) {
         WaitForSingleObject(p.hProcess, 60000); GetExitCodeProcess(p.hProcess, &code); CloseHandle(p.hThread); CloseHandle(p.hProcess);
     }
+#else
+    DWORD code = zip_folder(dir, name, zip) ? 0 : 1;
+#endif
     char shown[160];
     int zipped = code == 0 && GetFileAttributesA(zip) != INVALID_FILE_ATTRIBUTES;
     if (zipped) {
-        WIN32_FIND_DATAA d; char find[MAX_PATH]; snprintf(find, sizeof find, "%s\\*", dir);
+        WIN32_FIND_DATAA d; char find[MAX_PATH]; snprintf(find, sizeof find, "%s" SEP "*", dir);
         HANDLE h = FindFirstFileA(find, &d);
-        if (h != INVALID_HANDLE_VALUE) { do { if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { snprintf(path, sizeof path, "%s\\%s", dir, d.cFileName); DeleteFileA(path); } } while (FindNextFileA(h, &d)); FindClose(h); }
+        if (h != INVALID_HANDLE_VALUE) { do { if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { snprintf(path, sizeof path, "%s" SEP "%s", dir, d.cFileName); DeleteFileA(path); } } while (FindNextFileA(h, &d)); FindClose(h); }
         RemoveDirectoryA(dir);
         printf("bug-report: %s (screenshot %s)\n", zip, picture ? "yes" : "no");
-        snprintf(shown, sizeof shown, "userdata\\reports\\%s.zip", name);
+        snprintf(shown, sizeof shown, "userdata" SEP "reports" SEP "%s.zip", name);
     } else {
         printf("bug-report: %s (folder; zip failed, exit %lu)\n", dir, (unsigned long)code);
-        snprintf(shown, sizeof shown, "userdata\\reports\\%s", name);
+        snprintf(shown, sizeof shown, "userdata" SEP "reports" SEP "%s", name);
     }
     if (!g_job.send) {
         set_message("Bug report saved in the game folder: %s. It stays on your PC; F1 > Report sends one to the developer.", shown);

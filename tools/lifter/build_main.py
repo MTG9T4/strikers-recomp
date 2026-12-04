@@ -11,7 +11,9 @@ Flags and the bounded-time rule are ssbu-recomp's (tools/lifter/build_opt.py, GP
   3. then the whole file at -O0.
 Only files whose object is missing or older than the source (or funcs.h / runtime headers) are compiled.
 Prints counts, fallbacks and the slowest files; writes build/obj/main/_report.txt. Exit code 1 if any file fails.
-Environment: LLVM_ROOT (default deps/llvm), RECOMP_OPT (-O2), RECOMP_OPTNONE_LINES (20000), RECOMP_TIME_LIMIT (180),
+On macOS and Linux the system clang compiles for the machine's own CPU (tools/lifter/toolchain.py), objects *.o,
+position independent with hidden symbols (they are linked into the game's shared library).
+Environment: LLVM_ROOT (default deps/llvm on Windows, the system clang elsewhere), RECOMP_OPT (-O2), RECOMP_OPTNONE_LINES (20000), RECOMP_TIME_LIMIT (180),
 RECOMP_ARCH (extra target flags, e.g. -march=znver2; the objects then run on that CPU family and later ones only).
 A change of these does not recompile by itself: run with --force.
 """
@@ -25,12 +27,14 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
 import target as T  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import toolchain as TC  # noqa: E402
 GEN = T.build('lift', 'main')
 OBJ = T.build('obj', 'main')
 RUNTIME = os.path.join(T.RUNTIME, 'core')        # runtime.h, neon.h, fpexact.h: what the lifted C includes
-CLANG = os.path.join(os.environ.get('LLVM_ROOT', os.path.join(REPO, 'deps', 'llvm')), 'bin', 'clang.exe')
+CLANG = TC.clang()                               # Windows: clang 9 (deps/llvm); macOS / Linux: the system clang
 OPT = os.environ.get('RECOMP_OPT', '-O2')       # -O2: New Donk City 20 -> 30-36 fps against -O1 (Ryzen 5 3600XT)
-EXTRA = ['-ffp-contract=off'] + os.environ.get('RECOMP_ARCH', '').split()   # e.g. RECOMP_ARCH=-march=znver2: this PC's CPU only
+EXTRA = ['-ffp-contract=off'] + TC.lifted_flags() + os.environ.get('RECOMP_ARCH', '').split()   # e.g. RECOMP_ARCH=-march=znver2: this PC's CPU only
 OPTNONE_LINES = int(os.environ.get('RECOMP_OPTNONE_LINES', '20000'))
 TIME_LIMIT = float(os.environ.get('RECOMP_TIME_LIMIT', '180'))
 BASE_FLAGS = ['-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', GEN]
@@ -55,7 +59,7 @@ def function_sizes(path):
 
 def optnone_header(src, obj, limit):
     big = [(n, name, params) for n, name, params in function_sizes(src) if n > limit]
-    path = obj[:-4] + '.optnone.h'
+    path = obj[:-len(TC.OBJ)] + '.optnone.h'
     if not big:
         if os.path.exists(path):
             os.remove(path)
@@ -69,19 +73,19 @@ def optnone_header(src, obj, limit):
 
 def run_limited(cmd, limit):
     t = time.time()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **TC.popen_group())
     try:
         out, _ = p.communicate(timeout=limit)
         return p.returncode, out.decode('latin-1')[-3000:], time.time() - t
     except subprocess.TimeoutExpired:
-        subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)
+        TC.kill(p)
         p.communicate()
         return None, '', time.time() - t
 
 
 def compile_file(name):
     src = os.path.join(GEN, name)
-    obj = os.path.join(OBJ, name[:-2] + '.obj')
+    obj = os.path.join(OBJ, name[:-2] + TC.OBJ)
     total = 0.0
     for step, limit in enumerate((OPTNONE_LINES, OPTNONE_LINES // 4, OPTNONE_LINES // 16)):
         hdr, count, lines = optnone_header(src, obj, limit)
@@ -110,7 +114,7 @@ def main():
     names = sorted(n for n in os.listdir(GEN) if n.endswith('.c'))
     todo = []
     for n in names:
-        obj = os.path.join(OBJ, n[:-2] + '.obj')
+        obj = os.path.join(OBJ, n[:-2] + TC.OBJ)
         if force or not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(os.path.join(GEN, n)), newest_dep):
             todo.append(n)
     print('files: %d   to compile: %d   jobs: %d   %s %s' % (len(names), len(todo), jobs, CLANG, OPT))
@@ -133,7 +137,7 @@ def main():
           % (len(results), wall, sum(r[3] for r in results), len(failed), len(noted)))
     for name, code, out, secs, note in sorted(results, key=lambda r: -r[3])[:8]:
         print('  slowest: %-12s %6.0fs %s' % (name, secs, note))
-    objs = [os.path.join(OBJ, n[:-2] + '.obj') for n in names]
+    objs = [os.path.join(OBJ, n[:-2] + TC.OBJ) for n in names]
     have = sum(1 for o in objs if os.path.exists(o))
     print('objects present: %d of %d   total size %.0f MB'
           % (have, len(objs), sum(os.path.getsize(o) for o in objs if os.path.exists(o)) / 2 ** 20))

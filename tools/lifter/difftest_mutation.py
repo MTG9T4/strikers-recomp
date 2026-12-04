@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import recomp
 import difftest
+import toolchain as TC
 
 WORK = difftest.WORK
 MUT = os.path.join(WORK, 'mutant')
@@ -63,8 +64,8 @@ def main():
     lines[at:at] = clones
     os.makedirs(MUT, exist_ok=True)
     open(os.path.join(MUT, 'difftest_gen.c'), 'w').write('\n'.join(lines))
-    clang = os.path.join(os.environ.get('LLVM_ROOT', os.path.join(recomp._REPO, 'deps', 'llvm')), 'bin', 'clang.exe')
-    exe = os.path.join(MUT, 'difftest.exe')
+    clang = TC.clang()
+    exe = os.path.join(MUT, 'difftest' + TC.EXE)
     r = subprocess.run([clang, '-O0', '-w', '-fno-strict-aliasing', '-I', os.path.join(recomp._REPO, 'runtime', 'core'),
                         os.path.join(MUT, 'difftest_gen.c'), os.path.join(HERE, 'difftest_host.c'), '-o', exe],
                        capture_output=True, text=True)

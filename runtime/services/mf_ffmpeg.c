@@ -10,10 +10,32 @@
  * scripts/ffmpeg/build_ffmpeg_win.sh; scripts/fetch_media.py downloads them, SHA-256 checked) are loaded at the first
  * use, from STRIKERS_FFMPEG_DIR or from the exe's folder. Without them the game runs as before and nothing here is called.
  * Compiled against the headers of that same FFmpeg build (deps/ffmpeg/include): the DLL names follow their major versions. */
-#if defined(STRIKERS_ENABLE_FFMPEG) && defined(_WIN32) && defined(__has_include)
+#if !defined(_WIN32)
+/* macOS / Linux: FFmpeg is the only movie backend. plat_mf.inc is compiled here under its own (Media Foundation) names,
+ * which nnmovie_mf.c calls directly through plat/mfapi.h; FFmpeg is linked (tools/posix/build_ffmpeg.sh builds a static
+ * LGPL set into deps/<os>/prefix: link -lavformat -lavcodec -lswscale -lswresample -lavutil -lm). */
+#include "plat.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "plat/mfapi.h"
+#include "plat_mf.inc"
+/* The decoders the movies need, said once at the first movie (nnmovie_mf.c does not ask; on Windows ffmf_available does). */
+int ffmf_available(void) {
+    static int state = -1;
+    if (state < 0) {
+        const char *missing = !avcodec_find_decoder(AV_CODEC_ID_VP9) ? "VP9" : !avcodec_find_decoder(AV_CODEC_ID_VORBIS) ? "Vorbis" :
+                              !av_find_input_format("matroska") ? "the WebM demuxer" : NULL;
+        printf("movie: FFmpeg %s (libavcodec %u.%u)%s%s\n", av_version_info(), avcodec_version() >> 16, (avcodec_version() >> 8) & 0xff,
+               missing ? ": cannot play the movies, no " : "", missing ? missing : "");
+        state = !missing;
+    }
+    return state;
+}
+#elif defined(STRIKERS_ENABLE_FFMPEG) && defined(_WIN32) && defined(__has_include)
 #if __has_include(<libavcodec/avcodec.h>)        /* else: no fallback (nnmovie_mf.c checks the same) */
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

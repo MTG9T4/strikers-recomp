@@ -19,16 +19,67 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
+#ifdef PLAT_POSIX
+/* POSIX: a thread's CPU time in ns stands in for QueryThreadCycleTime (macOS: thread_info on its Mach port; Linux: its
+ * CPU-time clock); the system-wide busy share comes from host_statistics / /proc/stat, the process's from getrusage. */
+#include <sys/resource.h>
+#ifdef PLAT_MACOS
+#include <mach/mach.h>
+typedef struct { mach_port_t port; } ThreadClock;
+static void thread_clock_self(ThreadClock *t) { t->port = pthread_mach_thread_np(pthread_self()); }
+static ULONG64 thread_cpu_ns(const ThreadClock *t) {
+    thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    if (!t->port || thread_info(t->port, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) != KERN_SUCCESS) return 0;
+    return ((ULONG64)bi.user_time.seconds + (ULONG64)bi.system_time.seconds) * 1000000000ull + ((ULONG64)bi.user_time.microseconds + (ULONG64)bi.system_time.microseconds) * 1000ull;
+}
+static void system_ticks(double *idle, double *all) {
+    host_cpu_load_info_data_t li; mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+    *idle = *all = 0;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&li, &n) != KERN_SUCCESS) return;
+    for (int i = 0; i < CPU_STATE_MAX; i++) *all += (double)li.cpu_ticks[i];
+    *idle = (double)li.cpu_ticks[CPU_STATE_IDLE];
+}
+#else
+typedef struct { clockid_t clk; int ok; } ThreadClock;
+static void thread_clock_self(ThreadClock *t) { t->ok = !pthread_getcpuclockid(pthread_self(), &t->clk); }
+static ULONG64 thread_cpu_ns(const ThreadClock *t) {
+    struct timespec ts;
+    if (!t->ok || clock_gettime(t->clk, &ts)) return 0;
+    return (ULONG64)ts.tv_sec * 1000000000ull + (ULONG64)ts.tv_nsec;
+}
+static void system_ticks(double *idle, double *all) {
+    unsigned long long v[10] = {0};
+    *idle = *all = 0;
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return;
+    int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9]);
+    fclose(f);
+    for (int i = 0; i < n && i < 8; i++) *all += (double)v[i];       /* guest time (8, 9) is already counted in user */
+    if (n > 4) *idle = (double)v[3] + (double)v[4];                  /* idle + iowait */
+}
+#endif
+#define REC_CPU(r, out) (*(out) = thread_cpu_ns(&(r)->clk), 1)
+#define RUN_MIN 7000ull                           /* ns: a few microseconds of CPU, as the 20000 cycles below */
+#else
+#define REC_CPU(r, out) QueryThreadCycleTime((r)->h, (out))
+#define RUN_MIN 20000ull                          /* cycles */
+#endif
 
 int g_hitch_ms;                                   /* threshold; 0 = off */
 volatile const char *g_hitch_rt = "idle";         /* render thread: current scope (nvn_gl.c) */
 volatile uint64_t g_hitch_rt_arg;
 
-typedef struct { DWORD tid; HANDLE h; Ctx *volatile ctx; volatile LONG wait_render, pacing, fiber; char note[160]; } HRec;
+typedef struct { DWORD tid; HANDLE h; Ctx *volatile ctx; volatile LONG wait_render, pacing, fiber; char note[160];
+#ifdef PLAT_POSIX
+    ThreadClock clk;
+#endif
+} HRec;
 static HRec g_rec[256];
 static volatile LONG g_nrec;
 static __declspec(thread) HRec *t_rec;
@@ -39,7 +90,11 @@ static HRec *rec_get(void) {
     LONG i = InterlockedIncrement(&g_nrec) - 1;
     if (i >= 256) return NULL;
     g_rec[i].tid = GetCurrentThreadId();
+#ifdef _WIN32
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_rec[i].h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+#else
+    thread_clock_self(&g_rec[i].clk);
+#endif
     return t_rec = &g_rec[i];
 }
 void hitch_set_main(Ctx *c) { if (g_hitch_ms) { HRec *r = rec_get(); if (r) { r->ctx = c; g_main_rec = r; } } }
@@ -107,7 +162,9 @@ static ULONG64 g_thr_cyc[256];
 
 static DWORD WINAPI watchdog(LPVOID arg) {
     (void)arg;
+#ifdef _WIN32
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+#endif
     LARGE_INTEGER prev, now;
     ULONG64 main_cyc = 0, rt_cyc = 0;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -115,7 +172,11 @@ static DWORD WINAPI watchdog(LPVOID arg) {
     for (;;) {
         LARGE_INTEGER due;
         due.QuadPart = -10000;                    /* 1 ms */
+#ifdef _WIN32
         if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100); else Sleep(1);
+#else
+        (void)due; Sleep(1);                      /* nanosleep: about 1 ms already */
+#endif
         QueryPerformanceCounter(&now);
         double dt = (double)(now.QuadPart - prev.QuadPart) * 1000.0 / (double)g_freq.QuadPart;
         prev = now;
@@ -124,11 +185,11 @@ static DWORD WINAPI watchdog(LPVOID arg) {
         if (dt > g_sample_gap_max) g_sample_gap_max = dt;
         char key[200];
         ULONG64 cyc = 0, rc = 0;
-        QueryThreadCycleTime(m->h, &cyc);
-        int running = cyc - main_cyc > 20000;     /* more than a few microseconds of CPU since the last sample */
+        REC_CPU(m, &cyc);
+        int running = cyc - main_cyc > RUN_MIN;     /* more than a few microseconds of CPU since the last sample */
         main_cyc = cyc;
-        if (r) QueryThreadCycleTime(r->h, &rc);
-        int rt_running = rc - rt_cyc > 20000;
+        if (r) REC_CPU(r, &rc);
+        int rt_running = rc - rt_cyc > RUN_MIN;
         rt_cyc = rc;
         Ctx *c = m->ctx;
         const char *imp = c->in_import;
@@ -149,6 +210,7 @@ static DWORD WINAPI watchdog(LPVOID arg) {
         if (blocked_scan && (strstr(imp, "mutex") || strstr(imp, "Mutex"))) {      /* who owns the mutex, and what is the owner inside? */
             DWORD owner = os_mutex_owner(c->x[0]);
             int found = 0;
+#ifdef _WIN32
             for (int i = 0; owner && i < 256; i++) {
                 Ctx *tc; const char *name; HANDLE h;
                 if (!guest_thread_info(i, &tc, &name, &h)) break;
@@ -159,8 +221,10 @@ static DWORD WINAPI watchdog(LPVOID arg) {
                 bucket_add(key, dt); found = 1;
                 break;
             }
+#endif                                            /* POSIX: a plat thread handle does not give its thread id; the owner is named by id only */
             if (!found) { snprintf(key, sizeof key, "  (owner of mutex %llx) host thread %lu%s", (unsigned long long)c->x[0], (unsigned long)owner, owner ? " (not a guest thread)" : " (no owner at the sample)"); bucket_add(key, dt); }
         }
+#ifdef _WIN32                                     /* POSIX: guest threads' CPU time is not reachable through their handles: no "meanwhile" lines */
         if (blocked_scan) {                       /* who ran while the main thread stood still? */
             for (int i = 0; i < 256; i++) {
                 Ctx *tc; const char *name; HANDLE h;
@@ -175,6 +239,7 @@ static DWORD WINAPI watchdog(LPVOID arg) {
                 bucket_add(key, dt);
             }
         }
+#endif
         ReleaseSRWLockExclusive(&g_lock);
     }
 }
@@ -194,6 +259,7 @@ void hitch_frame(long long frame, double ms, int scene) {
     n = g_ncur; memcpy(b, g_cur, sizeof(Bucket) * (size_t)n); g_ncur = 0;
     ReleaseSRWLockExclusive(&g_lock);
     g_frames_seen++;
+#ifdef _WIN32
     FILETIME idle, kern, user, c0, e0, pk, pu;
     PROCESS_MEMORY_COUNTERS pmc;
     GetSystemTimes(&idle, &kern, &user);
@@ -204,6 +270,23 @@ void hitch_frame(long long frame, double ms, int scene) {
     double d_idle = (double)(FT(idle) - FT(idle0)), d_all = (double)(FT(kern) - FT(kern0)) + (double)(FT(user) - FT(user0)), d_us = (double)(FT(pk) - FT(pk0)) + (double)(FT(pu) - FT(pu0));
     DWORD d_faults = pmc.PageFaultCount - faults0;
     idle0 = idle; kern0 = kern; user0 = user; pk0 = pk; pu0 = pu; faults0 = pmc.PageFaultCount;
+#else
+    (void)idle0; (void)kern0; (void)user0; (void)pk0; (void)pu0;
+    static double sidle0, sall0, sproc0;
+    double sidle, sall;
+    struct rusage ru;
+    system_ticks(&sidle, &sall);
+    getrusage(RUSAGE_SELF, &ru);
+    double sproc = (double)ru.ru_utime.tv_sec * 1e6 + (double)ru.ru_utime.tv_usec + (double)ru.ru_stime.tv_sec * 1e6 + (double)ru.ru_stime.tv_usec;   /* us */
+    /* ticks and microseconds are different units: the process share is taken against the busy time in the same unit,
+     * from the number of CPUs and the frame's wall time */
+    double d_idle = sidle - sidle0, d_all = sall - sall0, d_proc_us = sproc - sproc0;
+    double busy_frac = d_all > 0 ? (d_all - d_idle) / d_all : 0.0;
+    double busy_us = busy_frac * ms * 1000.0 * (double)sysconf(_SC_NPROCESSORS_ONLN);
+    double d_us = busy_us > 0 ? d_proc_us * (d_all - d_idle) / busy_us : 0.0;   /* in ticks: d_us / (d_all - d_idle) is the process's share, as on Windows */
+    DWORD d_faults = (DWORD)((unsigned long)(ru.ru_minflt + ru.ru_majflt) - faults0);
+    sidle0 = sidle; sall0 = sall; sproc0 = sproc; faults0 = (DWORD)(ru.ru_minflt + ru.ru_majflt);
+#endif
     if (ms <= (double)g_hitch_ms || frame < 3) return;
     qsort(b, (size_t)n, sizeof b[0], cmp_bucket);
     double counted = 0;

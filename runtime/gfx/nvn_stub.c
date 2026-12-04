@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
 
@@ -168,6 +168,7 @@ typedef struct VPool { uint64_t key, base, size; int nseg, used, direct; VpSeg s
 static VPool *g_vpools;
 static SRWLOCK g_vp_lock = SRWLOCK_INIT;
 static unsigned long long g_vp_maps, g_vp_unmaps;
+#ifdef _WIN32
 typedef PVOID (WINAPI *VirtualAlloc2Fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
 typedef PVOID (WINAPI *MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
 typedef BOOL (WINAPI *UnmapViewOfFile2Fn)(HANDLE, PVOID, ULONG);
@@ -180,18 +181,23 @@ static UnmapViewOfFile2Fn p_UnmapViewOfFile2;
 #define MEM_PRESERVE_PLACEHOLDER 0x00000002
 #define MEM_COALESCE_PLACEHOLDERS 0x00000001
 #endif
+#endif
 int strikers_heap_section_offset(uint64_t addr, uint64_t size, HANDLE *section, uint64_t *offset);     /* strikers_nn.c */
 static void vp_fail(Ctx *c, const char *what, uint64_t a, uint64_t b) {
     printf("\nnvn: virtual memory pool: %s (0x%llx, 0x%llx; Windows error %lu)\n", what, (unsigned long long)a, (unsigned long long)b, GetLastError());
     guest_trap("nvnMemoryPoolMapVirtual: request that cannot be mapped exactly", c ? c->x[30] - 4 : 0);
 }
 static void vp_load(Ctx *c) {
+#ifdef _WIN32
     if (p_MapViewOfFile3) return;
     HMODULE k = GetModuleHandleA("kernelbase.dll");
     p_VirtualAlloc2 = (VirtualAlloc2Fn)(void *)GetProcAddress(k, "VirtualAlloc2");
     p_MapViewOfFile3 = (MapViewOfFile3Fn)(void *)GetProcAddress(k, "MapViewOfFile3");
     p_UnmapViewOfFile2 = (UnmapViewOfFile2Fn)(void *)GetProcAddress(k, "UnmapViewOfFile2");
     if (!p_VirtualAlloc2 || !p_MapViewOfFile3 || !p_UnmapViewOfFile2) vp_fail(c, "placeholder API missing (Windows 10 1803 or newer is needed)", 0, 0);
+#else
+    (void)c;
+#endif
 }
 static VPool *vp_find(uint64_t key) { VPool *v = g_vpools; while (v && v->key != key) v = v->next; return v; }
 /* Make segment boundaries at off (splits the segment containing it). Views are split by unmapping and mapping the two
@@ -206,12 +212,16 @@ static void vp_split(Ctx *c, VPool *v, uint64_t off) {
         VpSeg left = *s, right = *s;
         left.size = off - s->start;
         right.start = off; right.size = s->start + s->size - off; right.sec_off = s->sec_off + left.size;
+#ifdef _WIN32
         if (s->mapped) {
             if (!p_UnmapViewOfFile2(GetCurrentProcess(), (PVOID)(uintptr_t)(v->base + s->start), MEM_PRESERVE_PLACEHOLDER)) vp_fail(c, "unmap for a split", v->base + s->start, s->size);
         }
         if (!VirtualFree((PVOID)(uintptr_t)(v->base + left.start), (SIZE_T)left.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) vp_fail(c, "placeholder split", v->base + left.start, left.size);
+#endif
         v->seg[i] = left; v->seg[i + 1] = right; v->nseg++;
+#ifdef _WIN32
         if (left.mapped) { vp_map_view(c, v, &v->seg[i]); vp_map_view(c, v, &v->seg[i + 1]); }
+#endif
         return;
     }
 }
@@ -219,16 +229,25 @@ int strikers_heap_section_handle(HANDLE *h);                       /* strikers_n
 static int vp_map_view(Ctx *c, VPool *v, VpSeg *s) {
     HANDLE sec;
     if (!strikers_heap_section_handle(&sec)) vp_fail(c, "no heap section", 0, 0);
+#ifdef _WIN32
     PVOID r = p_MapViewOfFile3(sec, GetCurrentProcess(), (PVOID)(uintptr_t)(v->base + s->start), s->sec_off, (SIZE_T)s->size,
                                MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
     if (r != (PVOID)(uintptr_t)(v->base + s->start)) vp_fail(c, "MapViewOfFile3", v->base + s->start, s->size);
+#else
+    if (!plat_shared_view((void *)(uintptr_t)(v->base + s->start), s->size, (int)(intptr_t)sec - 1, s->sec_off))
+        vp_fail(c, "shared heap view", v->base + s->start, s->size);
+#endif
     return 1;
 }
 static void pool_virtual_init(Ctx *c, NvnObj *p) {
     vp_load(c);
     if (p->memory) vp_fail(c, "a virtual pool was given memory of its own", p->memory, p->size);
     if (!p->size || p->size % VP_GRAN) vp_fail(c, "virtual pool size is not a multiple of 64 KB", p->size, 0);
+#ifdef _WIN32
     PVOID base = p_VirtualAlloc2(GetCurrentProcess(), NULL, (SIZE_T)p->size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+#else
+    PVOID base = VirtualAlloc(NULL, (SIZE_T)p->size, MEM_RESERVE, PAGE_NOACCESS);
+#endif
     if (!base) vp_fail(c, "placeholder reservation", p->size, 0);
     VPool *v = calloc(1, sizeof *v);
     v->key = p->key; v->base = (uint64_t)(uintptr_t)base; v->size = p->size;
@@ -287,12 +306,19 @@ static void pool_map_virtual(Ctx *c) {
             if (first < 0) first = i;
             last = i;
             if (s->mapped) {
+#ifdef _WIN32
                 if (!p_UnmapViewOfFile2(GetCurrentProcess(), (PVOID)(uintptr_t)(v->base + s->start), MEM_PRESERVE_PLACEHOLDER)) vp_fail(c, "unmap", v->base + s->start, s->size);
+#else
+                if (!plat_shared_view((void *)(uintptr_t)(v->base + s->start), s->size, -1, 0))
+                    vp_fail(c, "restore reserved range", v->base + s->start, s->size);
+#endif
                 s->mapped = 0; g_vp_unmaps++;
             }
         }
         if (last > first) {
+#ifdef _WIN32
             if (!VirtualFree((PVOID)(uintptr_t)(v->base + voff), (SIZE_T)size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) vp_fail(c, "placeholder coalesce", v->base + voff, size);
+#endif
             memmove(&v->seg[first + 1], &v->seg[last + 1], sizeof(VpSeg) * (size_t)(v->nseg - last - 1));
             v->nseg -= last - first;
         }

@@ -48,6 +48,16 @@ void guest_svc(Ctx *c, uint32_t number);
     static inline void wr##bits(uint64_t a, uint##bits##_t v) { memcpy((void *)(uintptr_t)a, &v, sizeof v); }
 DEF_MEM(8) DEF_MEM(16) DEF_MEM(32) DEF_MEM(64)
 
+/* Ordered guest accesses publish and consume state shared by lifted threads. */
+#define DEF_ORDERED_MEM(bits) \
+    static inline uint##bits##_t rd_acquire##bits(uint64_t a) { \
+        return __atomic_load_n((uint##bits##_t *)(uintptr_t)a, __ATOMIC_ACQUIRE); \
+    } \
+    static inline void wr_release##bits(uint64_t a, uint##bits##_t v) { \
+        __atomic_store_n((uint##bits##_t *)(uintptr_t)a, v, __ATOMIC_RELEASE); \
+    }
+DEF_ORDERED_MEM(8) DEF_ORDERED_MEM(16) DEF_ORDERED_MEM(32) DEF_ORDERED_MEM(64)
+
 /* STXR: store only if the location still holds the value the matching LDXR read. Returns 0 on success. */
 void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits);
 #define DEF_STX(bits) \
@@ -65,7 +75,12 @@ DEF_STX(8) DEF_STX(16) DEF_STX(32) DEF_STX(64)
  * the same rule as STXR, on 16 bytes, with one 128-bit compare-and-swap (cmpxchg16b; the target attribute lets the
  * header compile without -mcx16: the 16-byte __sync builtin then still becomes the instruction, not a library call).
  * LDXP / STXP of two W registers are an 8-byte LDXR / STXR (rd64 / stx64). */
-__attribute__((target("cx16"))) static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
+#if defined(__x86_64__) || defined(_M_X64)
+#define RECOMP_CX16 __attribute__((target("cx16")))
+#else
+#define RECOMP_CX16                 /* arm64 hosts (Apple Silicon, Linux aarch64): a 16-byte CAS needs no target flag */
+#endif
+RECOMP_CX16 static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
     if (c->ex_addr != a) { c->ex_addr = ~0ull; stx_diag(c, a, 0, 0, lo, -128); return 1; }
     c->ex_addr = ~0ull;
     unsigned __int128 expected = ((unsigned __int128)c->ex_val2 << 64) | c->ex_val, v = ((unsigned __int128)hi << 64) | lo;

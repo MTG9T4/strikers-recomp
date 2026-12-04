@@ -1,16 +1,35 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Embedded libzt only. No native guest socket, adapter or routing changes.
  * Vendored libzt's Apache-2.0 C API; see runtime/provenance.json. */
+#ifdef _WIN32
 #include <winsock2.h>
-#include <windows.h>
+#endif
+#include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "zt_transport.h"
+#ifdef _WIN32
+#define STRIKERS_ZT_SDK 1
+#else
+/* macOS and Linux: the node is libstrikers_zt.dylib / .so beside the program, built from deps/libzt like the Windows
+ * DLL. A build without deps/libzt has no ZeroTier at all: [Network] mode = zerotier then falls back to Local Wireless
+ * on the same network plus internet rooms (read_mode), and everything else works. */
+#include "net_compat.h"
+#include <sys/file.h>
+#if defined(__has_include)
+#if __has_include("../../deps/libzt/include/ZeroTierSockets.h")
+#define STRIKERS_ZT_SDK 1
+#endif
+#endif
+#endif
+#ifdef STRIKERS_ZT_SDK
 #include "../../deps/libzt/include/ZeroTierSockets.h"
+#endif
 
 /* Resolve from an absolute path beside the executable, never PATH/CWD. Loading
  * is deferred until Join so offline mode never starts a node or sends traffic. */
+#ifdef STRIKERS_ZT_SDK
 #define API(ret, name, args) static ret (__cdecl *p_##name) args
 API(int,zts_init_from_storage,(const char*));
 API(int,zts_init_set_event_handler,(void (*)(void*)));
@@ -36,6 +55,16 @@ API(ssize_t,zts_bsd_recvfrom,(int,void*,size_t,int,struct zts_sockaddr*,zts_sock
 API(int,zts_util_ipstr_to_saddr,(const char*,unsigned short,struct zts_sockaddr*,zts_socklen_t*));
 API(int,zts_bsd_poll,(struct zts_pollfd*,zts_nfds_t,int));   /* optional (audit 05): zt_wait */
 API(int,zts_strikers_group_peers,(int,uint64_t,const uint64_t*,unsigned));
+#else
+static int (*p_zts_strikers_group_peers)(int,uint64_t,const uint64_t*,unsigned);   /* never loaded without the SDK */
+#endif
+int zt_available(void) {
+#ifdef STRIKERS_ZT_SDK
+    return 1;
+#else
+    return 0;
+#endif
+}
 static SRWLOCK zlock=SRWLOCK_INIT;
 static LONG64 group_network;
 static int group_enabled;
@@ -52,6 +81,7 @@ void zt_set_group_peers(const uint64_t *nodes,unsigned count) {
 static ZtStatus status;
 static LONG started, stopping;
 static HANDLE starter;
+#ifdef STRIKERS_ZT_SDK
 /* Audit 05: the SLDN socket is not closed here. It belongs to the LDN worker (opened, used and closed under nnldn's lock);
  * this runs at exit() on whichever thread ends the game, while that worker may be inside zts_bsd_recvfrom on it (lwIP is
  * built without full-duplex sockets): closing it from here raced the worker. Stopping the node is enough at exit. */
@@ -63,13 +93,16 @@ static void stop_node(void) {
 /* fd, family and the endpoint table are used only under nnldn's SLDN lock (ldn_init/finalize, the worker, lan_send), except
  * zt_wait (the worker, between its locked passes; fd does not change while the worker runs: it is opened before the worker
  * starts and closed after Finalize joined it). */
+#endif
 static int fd=-1, family;
 /* Endpoint tokens (audit 05): an entry not used (received from or sent to) for 60 s is reused for a new address when the
  * table is full. Before, 128 distinct sources over a session (players coming and going, or a member forging IPv4 sources,
  * which ZeroTier does not check by default) filled it for good, and no new player could be heard until a restart. SLDN keeps
  * a token only while its peer is heard (peers and scan results expire after 6 s), so a 60 s idle token is not in use. */
 #define ZT_ENDPOINT_IDLE_MS 60000
+#ifdef STRIKERS_ZT_SDK
 static struct {struct zts_sockaddr_storage addr;uint64_t used;} endpoints[128];
+#endif
 static unsigned endpoint_count;
 
 static void ini_path(char *path,unsigned cap) {
@@ -81,7 +114,11 @@ static void ini_path(char *path,unsigned cap) {
         snprintf(path,cap,"%s",p);char *a=strrchr(path,'/'),*b=strrchr(path,'\\');if(b&&(!a||b>a))a=b;
         if(a)snprintf(a+1,cap-(size_t)(a+1-path),"strikers.ini");else snprintf(path,cap,"strikers.ini");
     } else if((p=getenv("STRIKERS_USERDATA"))&&*p)snprintf(path,cap,"%s/strikers.ini",p);
+#ifdef _WIN32
     else {GetModuleFileNameA(NULL,exe,sizeof exe);char *s=strrchr(exe,'\\');if(s)*s=0;snprintf(path,cap,"%s/../config/strikers.ini",exe);}
+#else
+    else {svc_exe_dir(exe,sizeof exe);snprintf(path,cap,"%s/../config/strikers.ini",exe);}
+#endif
     char absolute[MAX_PATH];if(_fullpath(absolute,path,sizeof absolute))snprintf(path,cap,"%s",absolute);
 }
 void zt_ini_string(const char *key,const char *def,char *out,unsigned cap) {
@@ -103,7 +140,11 @@ static int service_configured(void) {
     if(p&&*p)snprintf(path,sizeof path,"%s",p);
     else if((p=getenv("STRIKERS_CONFIG"))&&*p){snprintf(path,sizeof path,"%s",p);char *a=strrchr(path,'/'),*b=strrchr(path,'\\');if(b&&(!a||b>a))a=b;if(a)strcpy_s(a+1,sizeof path-(a+1-path),"strikers.ini");else strcpy_s(path,sizeof path,"strikers.ini");}
     else if((p=getenv("STRIKERS_USERDATA"))&&*p)snprintf(path,sizeof path,"%s/strikers.ini",p);
+#ifdef _WIN32
     else{GetModuleFileNameA(NULL,path,sizeof path);char *s=strrchr(path,'\\');if(s)*s=0;strncat_s(path,sizeof path,"/../config/strikers.ini",_TRUNCATE);}
+#else
+    else{svc_exe_dir(path,sizeof path);strncat_s(path,sizeof path,"/../config/strikers.ini",_TRUNCATE);}
+#endif
     char absolute[MAX_PATH];if(_fullpath(absolute,path,sizeof absolute))snprintf(path,sizeof path,"%s",absolute);
     GetPrivateProfileStringA("Network","group_service","",value,sizeof value,path);
     return value[0]!=0;
@@ -122,6 +163,10 @@ int zt_set_group_network(const char *n) {
 static int lan_mode,relay_mode;
 static BOOL CALLBACK read_mode(PINIT_ONCE o,PVOID a,PVOID *c) {
     (void)o;(void)a;(void)c;char m[64],n[64];zt_config(m,sizeof m,n,sizeof n);
+#ifndef STRIKERS_ZT_SDK
+    if(!_stricmp(m,"zerotier")) {lan_mode=relay_mode=1;printf("[network] this build has no ZeroTier: Local Wireless uses the same network and internet rooms\n");}
+    else
+#endif
     if(!_stricmp(m,"zerotier")) {
         /* A group needs its network ID or a group service. With neither, it could never connect: Local Wireless
          * uses the same network and internet rooms instead. 0.1.0 shipped mode = zerotier with both empty. */
@@ -142,6 +187,7 @@ static void set_state(int state,const char *msg) {
 }
 void zt_status(ZtStatus *out) {AcquireSRWLockShared(&zlock);*out=status;ReleaseSRWLockShared(&zlock);}
 int zt_ready(void) {AcquireSRWLockShared(&zlock);int ready=status.state==2;ReleaseSRWLockShared(&zlock);return ready;}   /* per datagram: not a copy of the whole status (audit 05) */
+#ifdef STRIKERS_ZT_SDK
 static void event(void *ptr) {
     const zts_event_msg_t *m=ptr;
     if(!m->peer)return;
@@ -166,11 +212,25 @@ static DWORD WINAPI start_worker(void *unused) {
     int valid=strlen(n)==16&&strspn(n,"0123456789abcdefABCDEF")==16&&_strtoui64(n,NULL,16);
     if(!valid&&!service_configured()) {set_state(4,"Enter the group's 16-character network ID in strikers.ini, then restart.");return 0;}
     uint64_t network=valid?_strtoui64(n,NULL,16):0;
+#ifdef _WIN32
     GetModuleFileNameA(NULL,path,sizeof path);char *slash=strrchr(path,'\\');if(slash)*slash=0;
     strncat_s(path,sizeof path,"\\strikers_zt.dll",_TRUNCATE);
     HMODULE dll=LoadLibraryExA(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!dll){printf("[zerotier] LoadLibrary error=%lu path=%s\n",GetLastError(),path);set_state(4,"The game's strikers_zt.dll could not load. Restore it from your game package.");return 0;}
 #define LOAD(name) if(!(p_##name=(void*)GetProcAddress(dll,#name))){set_state(4,"The bundled ZeroTier library is incompatible.");return 0;}
+#else
+    /* by absolute path beside the program, never a library search path */
+    svc_exe_dir(path,sizeof path);
+#ifdef PLAT_MACOS
+    strncat_s(path,sizeof path,"/libstrikers_zt.dylib",_TRUNCATE);
+#else
+    strncat_s(path,sizeof path,"/libstrikers_zt.so",_TRUNCATE);
+#endif
+    void *dll=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+    if(!dll){printf("[zerotier] dlopen %s: %s\n",path,dlerror());set_state(4,"The game's ZeroTier library (libstrikers_zt) could not load. Restore it from your game package.");return 0;}
+#define GetProcAddress(module,name) dlsym((module),(name))
+#define LOAD(name) if(!(p_##name=(void*)dlsym(dll,#name))){set_state(4,"The bundled ZeroTier library is incompatible.");return 0;}
+#endif
     LOAD(zts_init_from_storage);LOAD(zts_init_set_event_handler);LOAD(zts_init_allow_port_mapping);LOAD(zts_init_allow_net_cache);
     LOAD(zts_node_start);LOAD(zts_node_stop);LOAD(zts_node_is_online);LOAD(zts_node_get_id);LOAD(zts_net_join);LOAD(zts_net_transport_is_ready);
     LOAD(zts_net_get_status);LOAD(zts_net_get_name);LOAD(zts_addr_get_str);LOAD(zts_addr_compute_6plane_str);
@@ -184,6 +244,9 @@ static DWORD WINAPI start_worker(void *unused) {
     if(p_zts_strikers_group_peers)p_zts_strikers_group_peers(group_enabled,(uint64_t)group_network,group_peers,group_count);
     ReleaseSRWLockExclusive(&zlock);
     p_zts_bsd_poll=(void*)GetProcAddress(dll,"zts_bsd_poll");
+#ifndef _WIN32
+#undef GetProcAddress
+#endif
     const char *user=getenv("STRIKERS_USERDATA");snprintf(root,sizeof root,"%s",user&&*user?user:"../userdata");
     if(!_fullpath(path,root,sizeof path)||!strncmp(path,"\\\\",2)){set_state(4,"Choose a local userdata folder for this player's identity.");return 0;}
     char drive[4]={path[0],':','\\',0};
@@ -192,8 +255,15 @@ static DWORD WINAPI start_worker(void *unused) {
     CreateDirectoryA(path,NULL);strncat_s(path,sizeof path,"/zerotier",_TRUNCATE);CreateDirectoryA(path,NULL);
     /* A process owns its identity exclusively. Never share keys between players. */
     char lockpath[MAX_PATH];snprintf(lockpath,sizeof lockpath,"%s/instance.lock",path);
+#ifdef _WIN32
     HANDLE identity=CreateFileA(lockpath,GENERIC_READ|GENERIC_WRITE,0,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     if(identity==INVALID_HANDLE_VALUE){set_state(4,"This player profile is already open. Close the other copy or use a separate userdata folder.");return 0;}
+#else
+    /* the share-nothing open's equivalent: an exclusive advisory lock held for the life of the node */
+    int identity=open(lockpath,O_RDWR|O_CREAT|O_CLOEXEC,0600);
+    if(identity>=0&&flock(identity,LOCK_EX|LOCK_NB)){close(identity);identity=-1;}
+    if(identity<0){set_state(4,"This player profile is already open. Close the other copy or use a separate userdata folder.");return 0;}
+#endif
     if(p_zts_init_from_storage(path)||p_zts_init_set_event_handler(event)||p_zts_init_allow_port_mapping(0)||p_zts_init_allow_net_cache(0)||p_zts_node_start()) {set_state(4,"ZeroTier could not start. Restart the game and try again.");return 0;}
     AcquireSRWLockExclusive(&zlock);status.network=network;ReleaseSRWLockExclusive(&zlock);
     int joined=0;
@@ -228,7 +298,11 @@ static DWORD WINAPI start_worker(void *unused) {
         } else set_state(1,"Joining the group's network...");
         Sleep(250);
     }
+#ifdef _WIN32
     CloseHandle(identity);return 0;
+#else
+    close(identity);return 0;
+#endif
 }
 void zt_start(void) {
     if(!zt_requested()||InterlockedCompareExchange(&started,1,0))return;
@@ -334,3 +408,14 @@ void zt_discover(uint16_t base,const void *data,unsigned size) {
         }
     }
 }
+#else
+/* no ZeroTier SDK in this build (POSIX without deps/libzt): read_mode never requests it, so these are not reached in play */
+void zt_start(void) {}
+int zt_open(uint16_t base,uint16_t *bound) {(void)base;(void)bound;return 0;}
+void zt_close(void) {}
+void zt_wait(unsigned ms) {Sleep(ms<2?ms:2);}
+int zt_endpoint(uint32_t token) {(void)token;return 0;}
+int zt_send(uint32_t token,uint16_t port,const void *data,unsigned size) {(void)token;(void)port;(void)data;(void)size;return -1;}
+int zt_recv(uint32_t *token,uint16_t *port,void *data,unsigned size) {(void)token;(void)port;(void)data;(void)size;return -1;}
+void zt_discover(uint16_t base,const void *data,unsigned size) {(void)base;(void)data;(void)size;}
+#endif

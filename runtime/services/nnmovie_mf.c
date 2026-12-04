@@ -95,12 +95,16 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <shlwapi.h>
+#else
+#include "plat/mfapi.h"                               /* macOS / Linux: the subset on FFmpeg (mf_ffmpeg.c, plat_mf.inc) */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,6 +148,18 @@ static int g_log;                                     /* STRIKERS_MOVIE_LOG */
 static uint64_t g_alloc_fn, g_free_fn, g_alloc_user;  /* movie::SetAllocator */
 static volatile LONG g_mf_started;
 static __declspec(thread) int t_com_init;
+#ifndef _WIN32
+/* macOS / Linux: the process's open file descriptors stand in for its handle count (/dev/fd lists them on both) */
+static BOOL GetProcessHandleCount(HANDLE p, DWORD *n) {
+    (void)p; *n = 0;
+    DIR *d = opendir("/dev/fd");
+    if (!d) return FALSE;
+    for (struct dirent *e; (e = readdir(d)); ) if (e->d_name[0] != '.') (*n)++;
+    closedir(d);
+    if (*n) (*n)--;                                   /* the directory's own descriptor */
+    return TRUE;
+}
+#endif
 /* Audit 06 debug aid STRIKERS_HANDLE_LOG=1: the process's handle count at the movie objects' creation and end. */
 static void mv_hlog(const char *what, const char *detail) {
     static int on = -1;
@@ -688,7 +704,11 @@ static HRESULT ext_open_reader_mf(Ext *e, unsigned char *data, size_t size) {
         const char *ext = strrchr(e->path, '.');
         const WCHAR *ctype = ext && _stricmp(ext, ".mp4") == 0 ? L"video/mp4" : ext && _stricmp(ext, ".mkv") == 0 ? L"video/x-matroska" : L"video/webm";
         IMFAttributes_SetString(ba, &MF_BYTESTREAM_CONTENT_TYPE, ctype);
+#ifdef _WIN32
         WCHAR name[64]; swprintf(name, 64, L"movie%hs", ext ? ext : ".webm");
+#else
+        WCHAR name[64]; swprintf(name, 64, L"movie%s", ext ? ext : ".webm");    /* POSIX wide printf: %s is a char string */
+#endif
         IMFAttributes_SetString(ba, &MF_BYTESTREAM_ORIGIN_NAME, name);
         IMFAttributes_Release(ba);
     }

@@ -9,7 +9,7 @@
  * 7 legacy arithmetic, 8 keys held, 9 arithmetic, A store register, C0 compare register. Anything else stops that cheat.
  * A fault (a pointer that is not there yet) skips that cheat for the frame; repeated faults switch it off.
  * Never while in a Local Wireless room (it would change only this player's game): cheats wait until the room is left. */
-#include <windows.h>
+#include "plat.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +19,12 @@ int strikers_heap_range(uint64_t *base, uint64_t *size);   /* os/switch_services
 int strikers_ldn_state(void);                              /* services/nnldn.c: 3 hosting a room, 5 in one */
 void pc_pad_navigation(unsigned long long *buttons, int *lx, int *ly);   /* gfx/pc_controls.inc: every pad's buttons */
 #define MAIN_BASE 0x7100000000ull
+#ifdef _WIN32
+#define fix_path(p) ((void)0)
+#else
+#define fix_path(p) plat_path(p)           /* the paths below are built with '\\'; fopen on POSIX wants '/' */
+#endif
+static char *last_sep(char *s) { char *a = strrchr(s, '\\'), *b = strrchr(s, '/'); return a > b ? a : b; }
 
 typedef struct { char name[96]; uint32_t *op; int n; int master, on, faults, broken; } Cheat;
 static Cheat *g_ch; static int g_nch;
@@ -27,12 +33,13 @@ static CRITICAL_SECTION g_lock; static volatile LONG g_ready;
 
 static void game_folder(char *out, size_t n) {
     DWORD got = GetModuleFileNameA(NULL, out, (DWORD)n);
-    char *s = got && got < n ? strrchr(out, '\\') : NULL;
+    char *s = got && got < n ? last_sep(out) : NULL;
     if (s) *s = 0; else snprintf(out, n, ".");
 }
 static int build_id(char out[17]) {
     char path[MAX_PATH]; game_folder(path, sizeof path);
     strncat(path, "\\build\\dump\\update\\exefs\\main", sizeof path - strlen(path) - 1);
+    fix_path(path);
     FILE *f = fopen(path, "rb"); unsigned char h[0x48];
     if (!f) return 0;
     int ok = fread(h, 1, sizeof h, f) == sizeof h && !memcmp(h, "NSO0", 4);
@@ -51,6 +58,7 @@ static void load(void) {
         do if (!_strnicmp(d.cFileName, g_build, 16)) { snprintf(g_file, sizeof g_file, "%s\\%s", dir, d.cFileName); break; } while (FindNextFileA(h, &d));
         FindClose(h);
     }
+    fix_path(g_file);
     if (!g_file[0]) { snprintf(g_status, sizeof g_status, "No cheats for this version: put %s.txt in the cheats folder.", g_build); return; }
     FILE *f = fopen(g_file, "rb");
     if (!f) return;
@@ -73,11 +81,12 @@ static void load(void) {
     }
     fclose(f);
     char en[MAX_PATH]; snprintf(en, sizeof en, "%s\\enabled.txt", dir);       /* names switched on last time */
+    fix_path(en);
     if ((f = fopen(en, "rb"))) {
         while (fgets(line, sizeof line, f)) { line[strcspn(line, "\r\n")] = 0; for (int i = 0; i < g_nch; i++) if (!strcmp(g_ch[i].name, line)) g_ch[i].on = 1; }
         fclose(f);
     }
-    snprintf(g_status, sizeof g_status, "%d cheats for this version (%s).", g_nch, strrchr(g_file, '\\') + 1);
+    snprintf(g_status, sizeof g_status, "%d cheats for this version (%s).", g_nch, last_sep(g_file) + 1);
     printf("cheats: %s\n", g_status);
 }
 
@@ -190,8 +199,14 @@ static int run(Cheat *c, Vm *vm, unsigned long long keys) {
 }
 
 static int run_safe(Cheat *c, Vm *vm, unsigned long long keys) {      /* 1 ran, 2 not yet, -1 not supported, 0 a fault */
+#ifdef _WIN32
     __try { int r = run(c, vm, keys); return r == 0 ? -1 : r; }
     __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return 0; }
+#else
+    volatile int res = 0;                     /* PLAT_TRY: no return from inside the block; a SIGSEGV/SIGBUS lands in PLAT_EXCEPT */
+    PLAT_TRY { int r = run(c, vm, keys); res = r == 0 ? -1 : r; } PLAT_EXCEPT { res = 0; } PLAT_END
+    return res;
+#endif
 }
 
 static DWORD WINAPI cheat_thread(void *unused) {
@@ -243,6 +258,7 @@ void cheats_set(int index, int on) {
     int n = 0;
     for (int i = 0; i < g_nch; i++) { if (g_ch[i].master) continue; if (n++ == index) { g_ch[i].on = on; printf("cheats: \"%s\" %s\n", g_ch[i].name, on ? "on" : "off"); } }
     game_folder(dir, sizeof dir); snprintf(en, sizeof en, "%s\\cheats\\enabled.txt", dir);
+    fix_path(en);
     FILE *f = fopen(en, "wb");
     if (f) { for (int i = 0; i < g_nch; i++) if (g_ch[i].on && !g_ch[i].master) fprintf(f, "%s\r\n", g_ch[i].name); fclose(f); }
     LeaveCriticalSection(&g_lock);

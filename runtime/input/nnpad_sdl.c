@@ -13,7 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "plat.h"
+#ifndef _WIN32
+#include "gfx_posix.h"
+#endif
 #include <SDL3/SDL.h>
 #include "nnpad.h"
 
@@ -346,18 +349,39 @@ static ULONGLONG file_mtime(const char *path) {
 }
 static void cfg_path(char *out) {
     const char *e = getenv("STRIKERS_CONFIG");
-    if (e && e[0]) { snprintf(out, MAX_PATH, "%s", e); return; }
+    if (e && e[0]) {
+        snprintf(out, MAX_PATH, "%s", e);
+#ifndef _WIN32
+        plat_path(out);
+#endif
+        return;
+    }
+#ifdef _WIN32
     char exe[MAX_PATH], tmp[MAX_PATH];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     char *s = strrchr(exe, '\\');
     if (s) *s = 0;
     snprintf(tmp, sizeof tmp, "%s\\..\\config\\strikers_controllers.ini", exe);
     if (!_fullpath(out, tmp, MAX_PATH)) snprintf(out, MAX_PATH, "%s", tmp);
+#else
+    const char *userdata = getenv("STRIKERS_USERDATA");
+    snprintf(out, MAX_PATH, "%s/strikers_controllers.ini", userdata && *userdata ? userdata : ".");
+#endif
 }
 static void make_dirs(const char *file) {
     char b[MAX_PATH];
     snprintf(b, sizeof b, "%s", file);
-    for (char *p = b + 3; *p; p++) if (*p == '\\' || *p == '/') { *p = 0; CreateDirectoryA(b, NULL); *p = '\\'; }
+    for (char *p = b + (*b == '/' ? 1 : 0); *p; p++) {
+#ifdef _WIN32
+        if (p == b + 2 && b[1] == ':') continue;
+#endif
+        if (*p == '\\' || *p == '/') {
+            char separator = *p;
+            *p = 0;
+            CreateDirectoryA(b, NULL);
+            *p = separator;
+        }
+    }
 }
 static void cfg_load(int first) {                 /* lock held */
     static Cfg n;
@@ -961,6 +985,9 @@ int nnpad_selftest(const NnHidHooks *h) {
     SDL_Joystick *js[10];
     uint64_t btn; int32_t st[4]; uint32_t attr;
     GetTempPathA(MAX_PATH, path); strcat(path, "strikers_pad_selftest\\strikers_controllers.ini");
+#ifndef _WIN32
+    plat_path(path);
+#endif
     make_dirs(path);
     DeleteFileA(path);
     _putenv_s("STRIKERS_CONFIG", path);

@@ -19,7 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include "sdklift.h"
 
 #define A0 (c->x[0])
@@ -98,22 +98,30 @@ static void fs_OpenDirectory(Ctx *c) {                    /* (DirectoryHandle *o
     d->magic = DIR_MAGIC;
     for (int r = 0; r < nroots; r++) {
         snprintf(pattern, sizeof pattern, "%s\\*", roots[r]);
+#ifdef _WIN32
         WIN32_FIND_DATAW fd;
         wchar_t wpattern[MAX_PATH + 4];
         MultiByteToWideChar(CP_ACP, 0, pattern, -1, wpattern, MAX_PATH + 4);
         HANDLE h = FindFirstFileW(wpattern, &fd);
+#else
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pattern, &fd);
+#endif
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
-            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            char name[0x301] = {0}, native[MAX_PATH];
+#ifdef _WIN32
+            if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL)) continue;
+            if (!WideCharToMultiByte(CP_ACP, 0, fd.cFileName, -1, native, sizeof native, NULL, NULL)) continue;
+#else
+            size_t len = strlen(fd.cFileName);
+            if (len >= sizeof name) continue;
+            memcpy(name, fd.cFileName, len + 1);
+            memcpy(native, name, len + 1);
+#endif
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
             int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, dup = 0;
-            char name[0x301];
-            memset(name, 0, sizeof name);
-            if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, 0x300, NULL, NULL)) continue;
-            if (r == nroots - 1 && nroots == 2) {            /* committed folder under a working folder: skip what the working state replaced or deleted */
-                char ansi[MAX_PATH];
-                WideCharToMultiByte(CP_ACP, 0, fd.cFileName, -1, ansi, sizeof ansi, NULL, NULL);
-                if (fs_dir_hidden((const char *)(uintptr_t)A1, ansi)) continue;
-            }
+            if (r == 1 && nroots == 2 && fs_dir_hidden((const char *)(uintptr_t)A1, native)) continue;
             for (int k = 0; k < d->count && !dup; k++) dup = _stricmp(d->entries[k].name, name) == 0;
             if (dup) continue;
             if (is_dir ? !(mode & 1) : !(mode & 2)) {
@@ -126,7 +134,11 @@ static void fs_OpenDirectory(Ctx *c) {                    /* (DirectoryHandle *o
             e->is_file = !is_dir;
             e->size = is_dir ? 0 : (int64_t)(((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
             d->count++;
+#ifdef _WIN32
         } while (FindNextFileW(h, &fd));
+#else
+        } while (FindNextFileA(h, &fd));
+#endif
         FindClose(h);
     }
     if (nroots == 2) {                                       /* drop the entries the open mode does not ask for */

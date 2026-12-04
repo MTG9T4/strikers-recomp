@@ -15,7 +15,9 @@
  *     clamp and the sample mask are dynamic state, so the key is (stages, topology class, pass formats, samples, logic op,
  *     sample shading): few keys per pair, which is what makes the prediction possible.
  * One lock (g_sh_lock) guards the stage table, the pipeline table, the signature / pair tables and the job queue. */
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 typedef struct { uint8_t unit, dim, shadow; uint16_t binding; } VSmp;
 typedef struct VStage {
     uint64_t h, hb;                                /* h: this variant (code, constants, canonical key, forced outputs); hb: code and constants only */
@@ -101,12 +103,13 @@ static uint64_t hmix(uint64_t h, const void *p, size_t n) {
 }
 /* the cache folder. STRIKERS_VK_CACHE=<folder> (tests: a first run on a cache of one's own, without touching the
  * shared ..\cache\vk); first called on the starting thread, before the workers exist. */
+enum { VK_CACHE_DIR_CAP = 200, VK_CACHE_PATH_CAP = VK_CACHE_DIR_CAP + 64 };
 static const char *vkc_dir(void) {
-    static char d[200];
+    static char d[VK_CACHE_DIR_CAP];
     if (!d[0]) { const char *e = getenv("STRIKERS_VK_CACHE"); snprintf(d, sizeof d, "%s", e && e[0] ? e : "../cache/vk"); }
     return d;
 }
-static const char *vkc_file(const char *name) { static char p[4][260]; static LONG i; char *b = p[InterlockedIncrement(&i) & 3]; snprintf(b, 260, "%s/%s", vkc_dir(), name); return b; }
+static const char *vkc_file(const char *name) { static char p[4][VK_CACHE_PATH_CAP]; static LONG i; char *b = p[InterlockedIncrement(&i) & 3]; snprintf(b, sizeof p[0], "%s/%s", vkc_dir(), name); return b; }
 static void compute_pipe_make(VStage *v);
 static uint64_t g_spv_unused;
 static PFN_vkCmdSetColorBlendEnableEXT vkCmdSetColorBlendEnableEXT;
@@ -150,7 +153,7 @@ static int spv_whole(const uint32_t *w, size_t n) {
     return (w[last] & 0xffff) == 56;               /* OpFunctionEnd */
 }
 static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; NULL when the file is not there */
-    char path[128];
+    char path[VK_CACHE_PATH_CAP];
     VkShaderModule mod = NULL;
     snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)h);
     FILE *fp = fopen(path, "rb");
@@ -178,7 +181,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
             if (InterlockedIncrement(&n) <= 2) printf("nvn_vk: GLSL dump %s: %s\n", dp, f ? "written" : "NOT written");
         }
     }
-    char path[128], log[2000];
+    char path[VK_CACHE_PATH_CAP], log[2000];
     uint32_t *words = NULL;
     size_t count = 0;
     VkShaderModule mod = NULL;
@@ -194,7 +197,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
      * worker's half-written file, kept the half module, and every pipeline of that stage failed with -13 until the game stopped
      * (a07-base1). Two games on one cache folder could meet the same way. */
     snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)h);
-    char tmp[160];
+    char tmp[VK_CACHE_PATH_CAP];
     snprintf(tmp, sizeof tmp, "%s/spv/%016llx.%lx.%lx.tmp", vkc_dir(), (unsigned long long)h, (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
     FILE *fp = fopen(tmp, "wb");
     if (fp) {
@@ -211,7 +214,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
     return mod;
 }
 static int stage_rec_read(int s, uint64_t vh, StageRec *r) {
-    char path[128];
+    char path[VK_CACHE_PATH_CAP];
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.st", vkc_dir(), s, (unsigned long long)vh);
     FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
@@ -296,7 +299,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
     int s = v->stage, done = 0;
     v->gprim = src->gprim;
     v->clip_mode=src->clip_mode;
-    char path[128];
+    char path[VK_CACHE_PATH_CAP];
     StageRec r;
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), s, (unsigned long long)v->hb);
     FILE *fp = fopen(path, "rb");
@@ -456,7 +459,18 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo, int 
 }
 
 /* ---------------------------------------------------------------- pipelines */
-typedef struct { uint32_t vs, fs, chanmask, sample_mask; int32_t cfmt[8], dfmt; uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, pad[3]; uint8_t blend[8][8]; } PKey;
+typedef struct {
+    uint32_t vs, fs, chanmask, sample_mask;
+    int32_t cfmt[8], dfmt;
+    uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, pad[3];
+    uint8_t blend[8][8];
+#ifndef _WIN32
+    uint32_t binding_count, attribute_count;
+    VkVertexInputBindingDescription bindings[17];
+    uint32_t divisors[17];
+    VkVertexInputAttributeDescription attributes[16];
+#endif
+} PKey;
 static uint64_t pkey_hash(const PKey *k) { return hmix(0xcbf29ce484222325ULL, k, sizeof *k); }      /* the table of pipelines (g_pipes, in memory only) */
 typedef struct Pipe { PKey k; VkPipeline p, p_fast; /* p_fast: the pipeline linked at once, after the optimised one took its place */ VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; VStage *vs, *fs, *gs /* see gs_pipe_get */; volatile LONG state; uint8_t recorded, predicted, used, libbed, lib_how; struct Pipe *next; } Pipe;      /* libbed: linked from libraries (layout and set layouts belong to the pair library); lib_how: 0 the pair library was there, 1 compiled by this build, 2 waited for */      /* state: 0 queued for a worker, 1 being made, 2 made */
 static Pipe *g_pipes[1024];
@@ -524,6 +538,9 @@ static uint32_t pipe_dyn_list(VkDynamicState *dyn) {
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
         VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT};
     uint32_t ndyn = 20;
+#ifndef _WIN32
+    if (!D.has_vids) ndyn--;      /* vertex input is the last entry in base */
+#endif
     memcpy(dyn, base, sizeof base);
     if (D.has_eds3) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
@@ -854,13 +871,26 @@ static VkResult gs_create_guarded(const VkGraphicsPipelineCreateInfo *gi, VkPipe
     static int test = -1;
     if (test < 0) test = getenv("STRIKERS_VK_TEST_GS_FAULT") && atoi(getenv("STRIKERS_VK_TEST_GS_FAULT"));
     *faulted = 0;
+    VkResult result = VK_ERROR_UNKNOWN;
+#ifdef _WIN32
     __try {
-        if (test) { volatile uintptr_t bad = 0x130; *(volatile int *)bad = 0; }      /* TEST ONLY: the driver's fault, read at 0x130 */
-        return vkCreateGraphicsPipelines(V.device, VK_NULL_HANDLE, 1, gi, NULL, out);
+#else
+    PLAT_TRY {
+#endif
+        if (test) { volatile uintptr_t bad = 0x130; *(volatile int *)bad = 0; }
+        result = vkCreateGraphicsPipelines(V.device, VK_NULL_HANDLE, 1, gi, NULL, out);
+#ifdef _WIN32
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        *faulted = 1; *out = VK_NULL_HANDLE;
-        return VK_ERROR_UNKNOWN;
+        *faulted = 1;
+        *out = VK_NULL_HANDLE;
     }
+#else
+    } PLAT_EXCEPT {
+        *faulted = 1;
+        *out = VK_NULL_HANDLE;
+    } PLAT_END
+#endif
+    return result;
 }
 static void gs_fault_note(const Pipe *p) {
     InterlockedExchange(&g_gs_off, 1);
@@ -987,6 +1017,28 @@ static double pipe_build(Pipe *p) {
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gi.pNext = &ri; gi.stageCount = nst; gi.pStages = st; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms;
     gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = p->layout;
+#ifndef _WIN32
+    VkVertexInputBindingDivisorDescriptionEXT divisors[17];
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisor_state = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    if (!D.has_vids) {
+        vi.vertexBindingDescriptionCount = k->binding_count;
+        vi.pVertexBindingDescriptions = k->bindings;
+        vi.vertexAttributeDescriptionCount = k->attribute_count;
+        vi.pVertexAttributeDescriptions = k->attributes;
+        for (uint32_t i = 0; i < k->binding_count; i++) {
+            if (k->divisors[i] <= 1) continue;
+            divisors[divisor_state.vertexBindingDivisorCount++] =
+                (VkVertexInputBindingDivisorDescriptionEXT){k->bindings[i].binding, k->divisors[i]};
+        }
+        if (divisor_state.vertexBindingDivisorCount) {
+            divisor_state.pVertexBindingDivisors = divisors;
+            vi.pNext = &divisor_state;
+        }
+        gi.pVertexInputState = &vi;
+    }
+#endif
     int faulted = 0;
     VkResult r = p->gs ? gs_create_guarded(&gi, &p->p, &faulted) : vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &p->p);
     if (faulted) {                                 /* the driver faulted (gs_create_guarded): no pipeline, its draws are left out */
@@ -1280,7 +1332,7 @@ typedef struct { uint32_t magic, compute; uint64_t vs_h, fs_h; PKey k; } PipeRec
 static PipeRec *g_pw_rec;
 static volatile LONG g_pw_next, g_pw_left;
 static LONG64 g_pw_t0, g_pw_t1;
-static char g_pcache_path[160];
+static char g_pcache_path[VK_CACHE_PATH_CAP];
 static VStage *pw_stage(int s, uint64_t vh) {      /* g_sh_lock held: a variant named by pipes.bin, from its record */
     StageRec r;
     VkShaderModule mod;
@@ -1403,7 +1455,7 @@ static void loading_barrier(LONG64 frame, LONG64 draws) {
  * forced by the fragment stage of the draw) are listed in the code's .var file by the run that first needed them. Here,
  * when the program is handed over (loading), each listed variant is made from its record, so the draw finds it. */
 static void variants_known(const SSrc *src, uint64_t hb) {
-    char path[300];
+    char path[VK_CACHE_PATH_CAP];
     VarRec e[32];
     int n, how;
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), src->stage, (unsigned long long)hb);
@@ -1707,7 +1759,9 @@ static int piperec_cmp(const void *a, const void *b) { return memcmp(a, b, sizeo
 static void prewarm_start(void) {
     /* Audit 07: a process created under a debugger has the debug heap unless _NO_DEBUG_HEAP=1 is in its environment: the driver's
      * compiler takes 60 times longer (a first launch 48 minutes instead of under half a minute; docs/audit-07.md). PEB NtGlobalFlag. */
+#ifdef _WIN32
     { unsigned long gf = *(unsigned long *)((char *)__readgsqword(0x60) + 0xBC); if (gf & 0x70) printf("nvn_vk: WARNING: this process has the Windows debug heap (NtGlobalFlag %lx: started by a debugger without _NO_DEBUG_HEAP=1): shaders compile about 60 times slower\n", gf); }
+#endif
     InitializeCriticalSection(&g_sh_lock); InitializeCriticalSection(&g_gpl_lock);
     InitializeConditionVariable(&g_sh_cv); InitializeConditionVariable(&g_jq_cv);
     vk_cache_mkdir(vkc_dir()); vk_cache_mkdir(vkc_file("spv")); vk_cache_mkdir(vkc_file("stage"));
@@ -1791,8 +1845,17 @@ static void prewarm_start(void) {
  * combination not met before whose stages or pipeline do not exist goes to the FRONT of the worker queue; the replay that
  * follows then finds them made, waits for the one being made, or makes a queued one itself: the work of a frame that needs
  * many new pipelines at once (the first frame of a new scene) is spread over all cores instead of done one by one at the draws.
- * Not followed: integer texture formats (taken as bound now) and, without extended dynamic state 3, anything. */
-typedef struct { Prog *prog[2], *gprog /* a geometry stage is bound (its draws are not followed: gs_pipe_get) */; int ncol, nattr, sig_ok, attr_new; TargetRef col[8], depth; uint32_t vattr[32], ints, sints, sig_tag; uint8_t logic; PKey sig; } Scan;
+ * Requires extended dynamic state 3. Geometry draws use their own pipeline path. */
+typedef struct {
+    Prog *prog[2], *gprog;  /* Geometry draws use gs_pipe_get. */
+    int ncol, nattr, sig_ok, attr_new;
+    TargetRef col[8], depth;
+    uint32_t vattr[32], ints, sints, sig_tag;
+    uint8_t logic;
+    PKey sig;
+    Job *first, *last;
+    LONG64 jobs, pipes;
+} Scan;
 static uint64_t g_scan_seen[8192];
 static void scan_sig(Scan *s) {
     memset(&s->sig, 0, sizeof s->sig);
@@ -1825,7 +1888,27 @@ static void scan_begin(Scan *s) {
     g_scan_ti[0] = (uint32_t)R.tex_int[0]; g_scan_ti[1] = (uint32_t)R.tex_int[1]; g_scan_tsi[0] = (uint32_t)R.tex_sint[0]; g_scan_tsi[1] = (uint32_t)R.tex_sint[1]; g_scan_tpool = R.tpool;
     s->prog[0] = R.prog[0]; s->prog[1] = R.prog[1]; s->gprog = R.prog[2]; s->ncol = R.ncol; memcpy(s->col, R.col, sizeof s->col); s->depth = R.depth;
     s->nattr = R.nattr; memcpy(s->vattr, R.vattr, sizeof s->vattr); s->attr_new = 1; s->logic = R.logic;
+    s->first = s->last = NULL;
+    s->jobs = s->pipes = 0;
     scan_sig(s);
+}
+static void scan_queue(Scan *s, Job *j) {
+    if (s->last) s->last->next = j;
+    else s->first = j;
+    s->last = j;
+}
+static void scan_publish(Scan *s) {
+    if (!s->first) return;
+    EnterCriticalSection(&g_sh_lock);
+    /* Keep the batch ahead of speculative work and compile its first draws first. */
+    s->last->next = g_jq_head;
+    g_jq_head = s->first;
+    if (!g_jq_tail) g_jq_tail = s->last;
+    g_jq_queued += s->jobs + s->pipes;
+    g_scan_jobs += s->jobs;
+    g_scan_pipes += s->pipes;
+    WakeAllConditionVariable(&g_jq_cv);
+    LeaveCriticalSection(&g_sh_lock);
 }
 static void scan_draw(Scan *s, unsigned prim) {
     static const uint8_t tclass[7] = {0, 1, 1, 1, 2, 2, 2};
@@ -1840,8 +1923,15 @@ static void scan_draw(Scan *s, unsigned prim) {
             if (nf == 0x6A) { s->ints |= 1u << i; s->sints |= 1u << i; }
         }
     }
-    uint64_t w[6] = {(uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44), p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0, s->sig_tag, tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16,
-                     (uint64_t)s->ints << 32 | s->sints, ((uint64_t)g_scan_ti[0] << 32 | g_scan_ti[1]) ^ ((uint64_t)g_scan_tsi[0] << 48 | (uint64_t)g_scan_tsi[1] << 16)};
+    uint64_t w[] = {
+        (uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44),
+        p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0,
+        s->sig_tag,
+        tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16,
+        (uint64_t)s->ints << 32 | s->sints,
+        (uint64_t)g_scan_ti[0] << 32 | g_scan_ti[1],
+        (uint64_t)g_scan_tsi[0] << 32 | g_scan_tsi[1],
+    };
     uint64_t tag = hmix(0xcbf29ce484222325ULL, w, sizeof w) | 1;
     unsigned slot = (unsigned)(tag >> 20) & 8191;
     if (g_scan_seen[slot] == tag) return;
@@ -1858,11 +1948,11 @@ static void scan_draw(Scan *s, unsigned prim) {
         uint64_t h = pkey_hash(&k);
         EnterCriticalSection(&g_sh_lock);
         Pipe *pf = pipe_find(&k, h);
-        if (!pf || pf->state == 0) {               /* not there, or waiting in the background queue: to the front */
+        if (!pf || pf->state == 0) {               /* Build a missing pipeline or prioritise a queued prediction. */
             Job *j = calloc(1, sizeof *j);
             j->kind = 1; j->pipe = pf ? pf : pipe_new(&k, vs, fs, h, 0);
-            job_push_front(j);
-            g_scan_pipes++;
+            scan_queue(s, j);
+            s->pipes++;
         }
         LeaveCriticalSection(&g_sh_lock);
         return;
@@ -1875,10 +1965,8 @@ static void scan_draw(Scan *s, unsigned prim) {
     j->kind = s->sig_ok ? 2 : 8; j->k = k; memcpy(j->key0, key0, 16); memcpy(j->key1, key1, 16);      /* 8: a target not made yet, the pass formats are unknown: the stages and their libraries only */
     job_copy_src(j, &d, 0, &a);
     if (has_f) job_copy_src(j, &d, 1, &b);
-    EnterCriticalSection(&g_sh_lock);
-    job_push_front(j);
-    g_scan_jobs++;
-    LeaveCriticalSection(&g_sh_lock);
+    scan_queue(s, j);
+    s->jobs++;
 }
 static void scan_list(uint64_t handle, int depth, Scan *s) {
     size_t len = 0;
@@ -1925,6 +2013,7 @@ static DWORD WINAPI scan_thread(void *arg) {
         WaitForSingleObject(SA.go, INFINITE);
         LONG64 ts = tk();
         for (int i = 0; i < SA.count; i++) scan_list(SA.handles[i], 0, &SA.s);
+        scan_publish(&SA.s);
         g_tm[9] += tk() - ts;
         SetEvent(SA.done);
     }
@@ -2019,7 +2108,7 @@ static void pcache_save(void) {
         if (vkGetPipelineCacheData(V.device, g_pcache, &n, data) != VK_SUCCESS) { free(data); return; }
     }
     LONG64 t1 = tk();
-    char tmp[176];
+    char tmp[sizeof g_pcache_path + sizeof ".tmp"];
     snprintf(tmp, sizeof tmp, "%s.tmp", g_pcache_path);
     FILE *fp = fopen(tmp, "wb");
     if (fp) { ok = fwrite(data, 1, n, fp) == n; fclose(fp); if (ok) ok = MoveFileExA(tmp, g_pcache_path, MOVEFILE_REPLACE_EXISTING) != 0; }

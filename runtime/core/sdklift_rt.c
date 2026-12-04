@@ -17,10 +17,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include "sdklift.h"
 
 static int g_ready;
+#ifndef _WIN32
+__attribute__((weak)) int g_host_argc;             /* POSIX has no __argc / __argv: boot.c's main fills its own (strong) copies */
+__attribute__((weak)) char **g_host_argv;
+#endif
 static uint8_t *g_file;                   /* sdk.elf as read from disk */
 static size_t g_file_size;
 static uint64_t g_symtab, g_strtab, g_nsym;
@@ -41,7 +45,12 @@ static void die(const char *fmt, ...) {
 static int load_image(void) {
     char path[1024];
     const char *env = getenv("STRIKERS_SDK_ELF");
+#ifdef _WIN32
     const char *g_elf = __argc > 1 && __argv ? __argv[1] : NULL; /* a wide-entry host may have no narrow argv */
+#else
+    extern int g_host_argc; extern char **g_host_argv;            /* boot.c's main (weak here: 0 in a program without it) */
+    const char *g_elf = g_host_argc > 1 && g_host_argv ? g_host_argv[1] : NULL;
+#endif
     if (env && env[0]) snprintf(path, sizeof path, "%s", env);
     else {
         snprintf(path, sizeof path, "%s", g_elf ? g_elf : GAME_ELF_DEFAULT);

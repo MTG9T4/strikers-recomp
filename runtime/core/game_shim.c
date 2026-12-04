@@ -8,6 +8,13 @@
  * import from the exe, so the six host functions the lifted code calls are forwarded through
  * pointers the exe hands over once at start-up (gamedll.c). */
 #include "host_cpu.h"
+#ifdef _WIN32
+#define GAME_EXPORT __declspec(dllexport)
+#else
+/* macOS / Linux: libstrikers_game.dylib / .so, its lifted code compiled with -fvisibility=hidden; only the bind
+ * functions are exported (tools/posix/build.py). */
+#define GAME_EXPORT __attribute__((visibility("default")))
+#endif
 
 typedef struct {
     void (*call_indirect)(Ctx *, uint64_t);
@@ -34,7 +41,7 @@ void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) { host.guest_uni
 void guest_svc(Ctx *c, uint32_t number) { host.guest_svc(c, number); }
 void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits) { host.stx_diag(c, a, expected, seen, v, bits); }
 
-__declspec(dllexport) void game_bind(const GameHost *h, GameTables *t) {
+GAME_EXPORT void game_bind(const GameHost *h, GameTables *t) {
     host = *h;
     t->fn_table = fn_table;
     t->fn_table_count = &fn_table_count;

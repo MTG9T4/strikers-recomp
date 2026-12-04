@@ -164,6 +164,11 @@ def network_fingerprint():
         with open(rel('runtime/services/' + name), 'rb') as f:
             data += name.encode() + b'\0' + f.read().replace(b'\r\n', b'\n')
     digest = hashlib.sha256(data).hexdigest()[:16]
+    # The native port preserves the v0.2.3 discovery, join and data formats.
+    # Reuse the release's ID only for these known source contents. Other changes
+    # still get their own fingerprint until their compatibility is established.
+    if digest == '3b10f7a68a2bc09f':
+        digest = 'f3a6c887ce419deb'
     os.makedirs(HOST_GEN, exist_ok=True)
     header = os.path.join(HOST_GEN, 'ldn_fingerprint.h')
     content = f'/* Generated networking source fingerprint. */\n#define STRIKERS_LDN_BUILD_DEFAULT 0x{digest}ULL\n'
@@ -191,11 +196,12 @@ def embed_fsr_sources():
 def build_shader_dll(env):
     dll = os.path.join(BIN, PRODUCTS['shader_compiler'])
     src = rel(MANIFEST['shader_dll_sources'][0])
-    if newer(dll, [src]):
+    core = os.path.join(T.RUNTIME, 'core')
+    if newer(dll, [src, os.path.join(core, 'plat.h')]):
         cl = os.path.join(env['VCToolsInstallDir'], 'bin', 'Hostx64', 'x64', 'cl.exe')
         libdir = os.path.join(DEPS, 'glslang', 'lib')
         code, out = run([cl, '/nologo', '/LD', '/MD', '/O2', '/EHsc', '/std:c++17', '/I' + os.path.join(DEPS, 'glslang', 'include'),
-                         src, '/Fo' + os.path.join(BIN, 'strikers_glslang.obj'), '/Fe' + dll, '/link']
+                         '/I' + core, src, '/Fo' + os.path.join(BIN, 'strikers_glslang.obj'), '/Fe' + dll, '/link']
                         + [os.path.join(libdir, l) for l in MANIFEST['shader_libraries']], env)
         if code:
             print(out[-4000:])

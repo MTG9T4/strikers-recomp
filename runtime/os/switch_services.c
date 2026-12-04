@@ -28,7 +28,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
+#ifndef _WIN32
+#include <SDL3/SDL.h>
+#include <fcntl.h>
+#endif
 #include "hostrt.h"
 #include "sdklift.h"
 
@@ -63,9 +67,18 @@ static void os_SetMemoryHeapSize(Ctx *c) {
     if (size % UNIT || size > HEAP_RESERVE) r = RESULT_OUT_OF_MEMORY;
     else {
         if (!g_heap) {
+#ifdef _WIN32
             g_heap_section = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE,
                                                 (DWORD)(HEAP_RESERVE >> 32), (DWORD)HEAP_RESERVE, NULL);
             if (g_heap_section) g_heap = MapViewOfFile(g_heap_section, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)HEAP_RESERVE);
+#else
+            int fd = plat_shared_create(HEAP_RESERVE);
+            if (fd >= 0) {
+                g_heap = plat_shared_reserve(fd, HEAP_RESERVE);
+                if (g_heap) g_heap_section = (HANDLE)(intptr_t)(fd + 1);
+                else close(fd);
+            }
+#endif
             if (!g_heap) printf("nn::os::SetMemoryHeapSize: cannot create the heap section (error %lu)\n", GetLastError());
         }
         if (!g_heap) r = RESULT_OUT_OF_MEMORY;
@@ -312,10 +325,18 @@ static void time_Finalize(Ctx *c) { InterlockedExchange(&g_time_init, 0); c->x[0
 static volatile LONG g_shot_orientation;
 int strikers_screenshot_orientation(void) { return (int)g_shot_orientation; }
 static void oe_SetScreenShotImageOrientation(Ctx *c) { InterlockedExchange(&g_shot_orientation, (LONG)(c->x[0] & 3)); }
+#ifdef _WIN32
 static HANDLE g_inact_req;
+#else
+static void SDLCALL apply_inactivity(void *extended) {
+    if (extended) SDL_DisableScreenSaver();
+    else SDL_EnableScreenSaver();
+}
+#endif
 static int g_inact_ext;
 static void oe_SetUserInactivityDetectionTimeExtended(Ctx *c) {
     int on = (int)(c->x[0] & 1);
+#ifdef _WIN32
     if (!g_inact_req) {
         REASON_CONTEXT rc;
         memset(&rc, 0, sizeof rc);
@@ -325,6 +346,9 @@ static void oe_SetUserInactivityDetectionTimeExtended(Ctx *c) {
         if (g_inact_req == INVALID_HANDLE_VALUE) g_inact_req = NULL;
     }
     if (g_inact_req && on != g_inact_ext) { if (on) PowerSetRequest(g_inact_req, PowerRequestDisplayRequired); else PowerClearRequest(g_inact_req, PowerRequestDisplayRequired); }
+#else
+    if (on != g_inact_ext) SDL_RunOnMainThread(apply_inactivity, on ? (void *)1 : NULL, false);
+#endif
     g_inact_ext = on;
 }
 static void oe_IsUserInactivityDetectionTimeExtended(Ctx *c) { c->x[0] = (uint64_t)g_inact_ext; }

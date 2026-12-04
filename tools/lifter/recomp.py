@@ -320,8 +320,10 @@ class Fn:
             return ';'                                   # fpcr / fpsr write
         if (w & 0xfffff0ff) == 0xd503305f:               # CLREX consumes the local exclusive monitor
             return 'c->ex_addr = ~0ULL;'
-        if (w & 0xfffff0ff) in (0xd50330bf, 0xd503309f, 0xd50330df):
-            return ';'                                   # clrex / dmb / dsb / isb
+        if (w & 0xfffff0ff) in (0xd50330bf, 0xd503309f): # DMB / DSB, conservatively fence all accesses
+            return '__atomic_thread_fence(__ATOMIC_SEQ_CST);'
+        if (w & 0xfffff0ff) == 0xd50330df:
+            return ';'                                   # ISB: lifted host instructions are immutable
         # SMO additions (SDK code: a data-cache maintenance loop in the audio server)
         if (w & 0xffffffe0) == 0xd53b0020:               # mrs ctr_el0: the console's Cortex-A57 reset value 0x8444C004
             return SET(bits(w, 4, 0), 1, '0x8444c004ULL')  # [doc] ARM Cortex-A57 TRM, CTR_EL0: 64-byte I and D lines
@@ -421,26 +423,28 @@ class Fn:
             return SET(rt, 1, ['rd32(%s)', 'rd64(%s)', '(int64_t)(int32_t)rd32(%s)'][opc] % a)
         if bits(w, 29, 24) == 8 and not v:               # exclusive / ordered
             size, o2, load, o1 = bits(w, 31, 30), bits(w, 23, 23), bits(w, 22, 22), bits(w, 21, 21)
+            read = 'rd_acquire' if bits(w, 15, 15) else 'rd'
             if o1:                                       # ldxp / ldaxp / stxp / stlxp (o2 = 1 is cas, size 0x casp: not here)
                 if o2 or not bits(w, 31, 31):
                     raise Unimpl('excl-pair')
                 rt2 = bits(w, 14, 10)                    # plain loads and a compare-and-swap, as ldxr / stxr below
                 if bits(w, 30, 30) == 0:                 # two W registers: one 8-byte exclusive, ex_val holds both
                     if load:
-                        return '{ uint64_t a = %s; c->ex_addr = a; c->ex_val = rd64(a); %s %s }' % (XS(rn), SET(rt, 0, 'c->ex_val'), SET(rt2, 0, 'c->ex_val >> 32'))
+                        return '{ uint64_t a = %s; c->ex_addr = a; c->ex_val = %s64(a); %s %s }' % (XS(rn), read, SET(rt, 0, 'c->ex_val'), SET(rt2, 0, 'c->ex_val >> 32'))
                     return SET(bits(w, 20, 16), 0, 'stx64(c, %s, ((uint64_t)%s << 32) | %s)' % (XS(rn), W(rt2), W(rt)))
                 if load:                                 # two X registers: ex_val / ex_val2, checked by stxp64 (16-byte CAS)
-                    return ('{ uint64_t a = %s; uint64_t lo = rd64(a), hi = rd64(a + 8); c->ex_addr = a; c->ex_val = lo; c->ex_val2 = hi; %s %s }'
-                            % (XS(rn), SET(rt, 1, 'lo'), SET(rt2, 1, 'hi')))
+                    fence = '__atomic_thread_fence(__ATOMIC_ACQUIRE);' if bits(w, 15, 15) else ''
+                    return ('{ uint64_t a = %s; uint64_t lo = rd64(a), hi = rd64(a + 8); %s c->ex_addr = a; c->ex_val = lo; c->ex_val2 = hi; %s %s }'
+                            % (XS(rn), fence, SET(rt, 1, 'lo'), SET(rt2, 1, 'hi')))
                 return SET(bits(w, 20, 16), 0, 'stxp64(c, %s, %s, %s)' % (XS(rn), X(rt), X(rt2)))
             nb = 8 << size
             rs = bits(w, 20, 16)
             if o2:                                       # ldar / stlr: ordered, not exclusive
                 if load:
-                    return SET(rt, 1, 'rd%d(%s)' % (nb, XS(rn)))
-                return 'wr%d(%s, %s);' % (nb, XS(rn), R(rt, size == 3))
+                    return SET(rt, 1, 'rd_acquire%d(%s)' % (nb, XS(rn)))
+                return 'wr_release%d(%s, %s);' % (nb, XS(rn), R(rt, size == 3))
             if load:                                     # ldxr / ldaxr: remember address and value
-                return '{ uint64_t a = %s; c->ex_addr = a; c->ex_val = rd%d(a); %s }' % (XS(rn), nb, SET(rt, 1, 'c->ex_val'))
+                return '{ uint64_t a = %s; c->ex_addr = a; c->ex_val = %s%d(a); %s }' % (XS(rn), read, nb, SET(rt, 1, 'c->ex_val'))
             # stxr / stlxr: succeeds only if the value is still the one loaded (compare-and-swap)
             return SET(rs, 0, 'stx%d(c, %s, %s)' % (nb, XS(rn), R(rt, size == 3)))
         if bits(w, 31, 31) == 0 and bits(w, 29, 24) in (0x0c, 0x0d):   # AdvSIMD structure load/store

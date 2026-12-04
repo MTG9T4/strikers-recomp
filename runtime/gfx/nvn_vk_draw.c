@@ -15,8 +15,14 @@
  * after destroy, barrier inside a pass, a view of an image in an unexpected layout) and prints every new pipeline. */
 #include <stdarg.h>
 #include <math.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#endif
+#ifdef _WIN32
+#ifdef _WIN32
 #include <direct.h>
+#endif
+#endif
 #include "tex_decode.h"
 #include "pc_geometry.h"
 static int have_targets_live(void);
@@ -77,12 +83,32 @@ static void vkd_fail(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); printf("nvn_vk: FATAL: "); vprintf(fmt, ap); printf("\n"); va_end(ap); fflush(stdout); ExitProcess(6);
 }
 #define DBG_ASSERT(c, ...) do { if (D.debug && !(c)) vkd_fail(__VA_ARGS__); } while (0)
-/* the pipeline-library mode. STRIKERS_VK_GPL wins (0 = whole pipelines, without libraries; 1 = a library per
- * stage pair, a measurement mode; 2 = a library per stage + loading barrier); without it VK_GPL_DEFAULT. */
+/* STRIKERS_VK_GPL overrides the default (0: whole pipelines, 1: library per stage
+ * pair, 2: library per stage and loading barrier). */
 #ifndef VK_GPL_DEFAULT
 #define VK_GPL_DEFAULT 2                           /* on by default where the driver has the extension; -DVK_GPL_DEFAULT=0 or STRIKERS_VK_GPL=0 for the old path */
 #endif
-static int vk_gpl_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("STRIKERS_VK_GPL"); m = e && e[0] ? atoi(e) : VK_GPL_DEFAULT; } return m; }
+static const char *vk_gpl_default_off_reason(void) {
+    /* Precompiling libraries for thousands of stages can exhaust memory on llvmpipe. */
+    if (V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) return "off by default for CPU Vulkan devices";
+#ifdef _WIN32
+    /* Radeon 780M / Z1 Extreme: driver 32.0.23044.19 faults before the first frame with stage libraries enabled. */
+    if (V.props.vendorID == 0x1002 && V.props.deviceID == 0x15bf && V.props.driverVersion == 0x00800184)
+        return "off by default for this AMD Windows device and driver (stage-library startup fault)";
+#endif
+    return NULL;
+}
+static int vk_gpl_default(void) {
+    return vk_gpl_default_off_reason() ? 0 : VK_GPL_DEFAULT;
+}
+static int vk_gpl_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *value = getenv("STRIKERS_VK_GPL");
+        mode = value && *value ? atoi(value) : vk_gpl_default();
+    }
+    return mode;
+}
 
 /* ---------------------------------------------------------------- device features */
 static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties *dext, uint32_t ndext) {
@@ -97,12 +123,16 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     D.f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES; D.f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     D.f2.pNext = &D.f11; D.f11.pNext = &D.f12; D.f12.pNext = &D.f13; tail = &D.f13.pNext;
     D.exts[D.next++] = "VK_KHR_swapchain";
+    if (has_name(dext, ndext, "VK_KHR_portability_subset"))
+        D.exts[D.next++] = "VK_KHR_portability_subset";
     if(V.has_caps2 && has_name(dext,ndext,"VK_EXT_full_screen_exclusive")) {V.has_fse=1;D.exts[D.next++]="VK_EXT_full_screen_exclusive";}
 #define EXT(flag, name, st, stype) if (has_name(dext, ndext, name)) { D.flag = 1; D.exts[D.next++] = name; D.st.sType = stype; *tail = &D.st; tail = &D.st.pNext; }
     EXT(has_vids, "VK_EXT_vertex_input_dynamic_state", vids, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT)
     EXT(has_cbc, "VK_EXT_custom_border_color", cbc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT)
     EXT(has_pv, "VK_EXT_provoking_vertex", pv, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT)
+#ifndef __APPLE__
     EXT(has_iu8, "VK_EXT_index_type_uint8", iu8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT)
+#endif
     EXT(has_plr, "VK_EXT_primitive_topology_list_restart", plr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT)
     EXT(has_vad, "VK_EXT_vertex_attribute_divisor", vad, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT)
     EXT(has_dcc, "VK_EXT_depth_clip_control", dcc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT)
@@ -119,6 +149,10 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     D.has_vids = D.has_vids && D.vids.vertexInputDynamicState; D.has_cbc = D.has_cbc && D.cbc.customBorderColors && D.cbc.customBorderColorWithoutFormat;
     D.has_pv = D.has_pv && D.pv.provokingVertexLast; D.has_iu8 = D.has_iu8 && D.iu8.indexTypeUint8; D.has_plr = D.has_plr && D.plr.primitiveTopologyListRestart;
     D.has_dcc = D.has_dcc && D.dcc.depthClipControl;
+    D.has_vad = D.has_vad && D.vad.vertexAttributeInstanceRateDivisor;
+#ifndef _WIN32
+    if (getenv("STRIKERS_VK_STATIC_VERTEX_INPUT")) D.has_vids = 0;  /* exercise the portability path on any driver */
+#endif
     /* blend / mask / polygon / multisample state out of the pipeline key, only when the GPU has ALL of these (else all stay in the key) */
     D.has_eds3 = D.has_eds3 && D.eds3.extendedDynamicState3ColorBlendEnable && D.eds3.extendedDynamicState3ColorBlendEquation && D.eds3.extendedDynamicState3ColorWriteMask && D.eds3.extendedDynamicState3PolygonMode &&
                  D.eds3.extendedDynamicState3AlphaToCoverageEnable && D.eds3.extendedDynamicState3SampleMask && (D.eds3.extendedDynamicState3DepthClampEnable || !D.f2.features.depthClamp);
@@ -130,14 +164,22 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
            D.ext_gpl ? "yes" : "NO", D.ext_so ? "yes" : "NO", D.has_eds3 ? "yes" : "NO", D.has_vids ? "yes" : "NO", D.has_gpl ? "YES" : "no");
     /* ONE line that says which path draws and why */
     {   const char *e = getenv("STRIKERS_VK_GPL");
+        const char *default_off_reason = vk_gpl_default_off_reason();
+        int overridden = e && *e;
         int m = vk_gpl_mode();
         printf("nvn_vk_path: %s: %s (STRIKERS_VK_GPL %s; default %d; STRIKERS_VK_GPL=0 is the switch back to whole pipelines)\n",
                D.has_gpl && m >= 2 ? "STAGE LIBRARIES + loading barrier (a draw links, nothing is compiled near a scene)" : D.has_gpl ? "PAIR LIBRARIES (STRIKERS_VK_GPL=1, a measurement mode)" : "WHOLE PIPELINES (made by the workers from the list of earlier runs; a first use can hold a frame)",
-               !m ? (e ? "turned off by STRIKERS_VK_GPL=0" : "off by default in this build") : D.has_gpl ? (e ? "asked for by STRIKERS_VK_GPL" : "the default: the driver has VK_EXT_graphics_pipeline_library, extended dynamic state 3 and dynamic vertex input") :
-               !D.ext_gpl ? "the driver has NO VK_EXT_graphics_pipeline_library: fallen back" : "the driver lacks extended dynamic state 3 or dynamic vertex input: fallen back", e ? e : "not set", VK_GPL_DEFAULT);
+               !m ? (overridden ? "turned off by STRIKERS_VK_GPL=0" : default_off_reason ? default_off_reason : "off by default in this build") : D.has_gpl ? (overridden ? "asked for by STRIKERS_VK_GPL" : "the default: the driver has VK_EXT_graphics_pipeline_library, extended dynamic state 3 and dynamic vertex input") :
+               !D.ext_gpl ? "the driver has NO VK_EXT_graphics_pipeline_library: fallen back" : "the driver lacks extended dynamic state 3 or dynamic vertex input: fallen back", overridden ? e : "not set", vk_gpl_default());
     }
     if (!D.f13.dynamicRendering || !D.f13.synchronization2) vkd_fail("the device lacks dynamicRendering / synchronization2");
-    if (!D.has_vids) nvn_vk_missing("a GPU without VK_EXT_vertex_input_dynamic_state (the vertex layout is not yet part of the pipeline key)");
+    if (!D.has_vids) {
+#ifdef _WIN32
+        nvn_vk_missing("a GPU without VK_EXT_vertex_input_dynamic_state (the vertex layout is not yet part of the pipeline key)");
+#else
+        printf("nvn_vk: vertex layouts are part of the pipeline key (static Vulkan vertex input)\n");
+#endif
+    }
     if (!D.f2.features.textureCompressionBC) nvn_vk_missing("a GPU without BC texture compression");
     di->enabledExtensionCount = D.next; di->ppEnabledExtensionNames = D.exts; di->pNext = &D.f2;
     printf("nvn_vk: features: vertex input dynamic %d, custom border colour %d, provoking vertex last %d, 8-bit indices %d, list restart %d, ASTC %d, depth clamp %d, wide lines %d, robust buffers %d\n",
@@ -152,7 +194,9 @@ static int g_nblk;
 static LONG64 g_mem_total, g_mem_leak;
 /* Audit 05 (F60): what memory was left when the driver refused something: the PC's commit (system memory plus page file, which
  * every game's Vulkan memory is charged to on Windows), this process's private bytes and its Vulkan memory. */
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 static void vk_memory_note(char *out, size_t n) {
     MEMORYSTATUSEX ms; memset(&ms, 0, sizeof ms); ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
     PROCESS_MEMORY_COUNTERS_EX pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
@@ -947,7 +991,7 @@ static float rs_wide(void) {
 }
 #define RS_ON (rs_scale() != 1.0f || rs_wide() != 1.0f)
 #define PC_BYTES (rs_wide() != 1.0f ? 24 : RS_ON ? 20 : 16)    /* MXPC: mx_alpha, mx_point_size, mx_fcs, mx_fcsy, mx_wide */
-#define PC_STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | (rs_wide() != 1.0f ? VK_SHADER_STAGE_GEOMETRY_BIT : 0))    /* ultrawide: geometry stages read mx_wide */
+#define PC_STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | (D.f2.features.geometryShader && rs_wide() != 1.0f ? VK_SHADER_STAGE_GEOMETRY_BIT : 0))    /* ultrawide: geometry stages read mx_wide */
 /* Scene attachments include the game's dynamic-resolution sizes (for example
  * 1723x969), not just 1920x1080. Keep paired colour/depth targets in one grid.
  * Scale the bloom pyramid too; its normalized taps stay tied to the scene.
@@ -1028,6 +1072,9 @@ static void vtx_switches(void) {
     g_vtxgrow = !(getenv("STRIKERS_VK_VTXGROW") && !atoi(getenv("STRIKERS_VK_VTXGROW")));
     g_vtxcheck = getenv("STRIKERS_VK_VTXCHECK") && atoi(getenv("STRIKERS_VK_VTXCHECK"));
 }
+static int primitive_restart(unsigned prim) {
+    return R.restart && (D.has_plr || prim == 3 || prim == 5 || prim == 6);
+}
 /* The largest index of [addr, addr + count) of index type t (0 8-bit, 1 16-bit, 2 32-bit), restart indices left out;
  * remembered for the generation (R.gen: guest memory may change between batches) unless a host write logged since the
  * entry was last checked overlaps the range (wpos, as ring_put; before, every indexed draw scanned the whole log and a hit
@@ -1044,7 +1091,9 @@ static uint32_t index_max(uint64_t addr, int count, unsigned t) {
     }
     const uint8_t *src = P(addr);
     uint32_t mx = 0;
-    int k = 0, per = 16 >> t;                      /* indices in 16 bytes */
+    int k = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    int per = 16 >> t;                      /* indices in 16 bytes */
     __m128i ones = _mm_set1_epi8(-1), rs = R.restart ? ones : _mm_setzero_si128();
     if (t == 0) {
         __m128i m = _mm_setzero_si128();
@@ -1067,6 +1116,7 @@ static uint32_t index_max(uint64_t addr, int count, unsigned t) {
         uint32_t b[4]; _mm_storeu_si128((__m128i *)b, _mm_xor_si128(m, flip));
         for (int i = 0; i < per; i++) if (b[i] > mx) mx = b[i];
     }
+#endif
     if (t == 0) { for (; k < count; k++) { uint32_t v = src[k]; if (v > mx && !(R.restart && v == 0xFFu)) mx = v; } }
     else if (t == 1) { const uint16_t *p16 = (const uint16_t *)src; for (; k < count; k++) { uint32_t v = p16[k]; if (v > mx && !(R.restart && v == 0xFFFFu)) mx = v; } }
     else { const uint32_t *p32 = (const uint32_t *)src; for (; k < count; k++) { uint32_t v = p32[k]; if (v > mx && !(R.restart && v == 0xFFFFFFFFu)) mx = v; } }
@@ -2988,17 +3038,8 @@ static int draw_prepare(unsigned prim) {
         memcpy(k.blend, R.blend, sizeof k.blend);
     }
     pkey_targets(&k);
-    Pipe *p = gs ? gs_pipe_get(&k, vs, gs, fs) : pipe_get(&k, vs, fs);
-    if (!p) return 0;                              /* shader_wait = skip: the pipeline is being made by a worker, the draw is left out (counted in pipe_get) */
-    if (gs) g_gs_draws++;
-    if (!R.pipe_bound) R.dyn3_dirty = 1;          /* a new command buffer, or a pipeline of our own with static state was bound */
-    if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
-    if (R.dyn_dirty || (D.dynamic_dcc && g_dl.clip!=(uint32_t)((nvn_front_clip_modes()>>8)==0))) { set_dynamic_state(); R.dyn_dirty = 0; }
-    if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
-    if (gs && g_gs_dbg_fs) { vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); R.dyn_dirty = 1; g_dyn_inval = 1; }      /* STRIKERS_VK_GS_DEBUG=3 (gs_pipe_get) */
-    vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]);
-    vkCmdSetPrimitiveRestartEnable(R.cmd, R.restart && (D.has_plr || prim == 3 || prim == 5 || prim == 6));
     /* 4. vertex input */
+    Pipe *p;
     {
         VkVertexInputBindingDescription2EXT bd[17];
         VkVertexInputAttributeDescription2EXT ad[16];
@@ -3033,7 +3074,33 @@ static int draw_prepare(unsigned prim) {
             for (uint32_t i = 0; i < na; i++) if (ad[i].binding == 16) ad[i].binding = nb;
             vb[nb] = R.zero; vo[nb] = 65536; nb++;
         }
-        {   /* set again only when it differs from the last one set in this command buffer (R.vi_dirty: a new command buffer,
+#ifndef _WIN32
+        if (!D.has_vids) {
+            k.binding_count = nb;
+            k.attribute_count = na;
+            for (uint32_t i = 0; i < nb; i++) {
+                if (bd[i].divisor > 1 && !D.has_vad) {
+                    nvn_vk_missing("a vertex instance divisor greater than one on a GPU without vertex attribute divisors");
+                    return 0;
+                }
+                k.bindings[i] = (VkVertexInputBindingDescription){bd[i].binding, bd[i].stride, bd[i].inputRate};
+                k.divisors[i] = bd[i].divisor;
+            }
+            for (uint32_t i = 0; i < na; i++)
+                k.attributes[i] = (VkVertexInputAttributeDescription){ad[i].location, ad[i].binding, ad[i].format, ad[i].offset};
+        }
+#endif
+        p = gs ? gs_pipe_get(&k, vs, gs, fs) : pipe_get(&k, vs, fs);
+        if (!p) return 0;                              /* shader_wait = skip: the pipeline is being made by a worker, the draw is left out (counted in pipe_get) */
+        if (gs) g_gs_draws++;
+        if (!R.pipe_bound) R.dyn3_dirty = 1;          /* a new command buffer, or a pipeline of our own with static state was bound */
+        if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
+        if (R.dyn_dirty || (D.dynamic_dcc && g_dl.clip!=(uint32_t)((nvn_front_clip_modes()>>8)==0))) { set_dynamic_state(); R.dyn_dirty = 0; }
+        if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
+        if (gs && g_gs_dbg_fs) { vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); R.dyn_dirty = 1; g_dyn_inval = 1; }      /* STRIKERS_VK_GS_DEBUG=3 (gs_pipe_get) */
+        vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]);
+        vkCmdSetPrimitiveRestartEnable(R.cmd, primitive_restart(prim));
+        if (vkCmdSetVertexInputEXT) {   /* set again only when it differs from the last one set in this command buffer (R.vi_dirty: a new command buffer,
              * or a pipeline of our own set another one); the descriptions are memset, so memcmp compares them whole */
             static VkVertexInputBindingDescription2EXT lbd[17];
             static VkVertexInputAttributeDescription2EXT lad[16];
@@ -3178,7 +3245,7 @@ static void stencil_clear_masked(uint32_t mask, uint32_t value, int sx, int sy, 
     vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); vkCmdSetDepthWriteEnable(R.cmd, VK_FALSE); vkCmdSetDepthCompareOp(R.cmd, VK_COMPARE_OP_ALWAYS); vkCmdSetStencilTestEnable(R.cmd, VK_TRUE);
     vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS);
     vkCmdSetDepthBiasEnable(R.cmd, VK_FALSE); vkCmdSetPrimitiveRestartEnable(R.cmd, VK_FALSE); vkCmdSetRasterizerDiscardEnable(R.cmd, VK_FALSE);
-    vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
+    if (vkCmdSetVertexInputEXT) vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
     R.vi_dirty = 1;                                /* the next draw sets its own vertex input again */
     vkCmdDraw(R.cmd, 3, 1, 0, 0);
     R.pipe_bound = NULL; R.dyn_dirty = 1; g_dyn_inval = 1;      /* the states set above are not those set_dynamic_state last sent */
@@ -3563,15 +3630,32 @@ static void vk_draw_elements(unsigned prim, unsigned type, int count, uint64_t i
     unsigned t = type < 3 ? type : 1;
     if (count <= 0 || !indices) { R.frame_skipped++; nvn_front_count(1, 1); return; }
     if (prim == 7) { vk_draw_quads(0, (uint32_t)count, type, indices, base_vertex, base_inst, inst); return; }
-    if (t == 0 && !D.has_iu8) { nvn_vk_missing("8-bit indices on a GPU without VK_EXT_index_type_uint8"); return; }
     BufRef ib;
+    VkIndexType index_type = t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     if (g_cb_live && cb_overlap(indices, (uint64_t)count << t)) CB_SYNC(6);      /* index_max reads the indices from guest memory: compute results there first */
-    g_rp_kind = 3; buf_ref(indices, (uint64_t)count << t, (uint64_t)1 << t, &ib); g_rp_kind = 4;    /* before the draw is prepared: a ring wrap submits */
+    if (t == 0 && !D.has_iu8) {
+        /* MoltenVK 1.4.2 widens the entire bound range on each draw. With
+         * vkCmdBindIndexBuffer that can be hundreds of MiB of the stream ring.
+         * Widen just the indices used by this draw and preserve restart markers. */
+        uint64_t bytes = (uint64_t)count * sizeof(uint16_t);
+        ib.off = ring_raw(NULL, bytes);
+        ib.buf = R.ring;
+        const uint8_t *src = P(indices);
+        uint16_t *dst = (uint16_t *)((uint8_t *)R.ring_mem.map + ib.off);
+        int restart = primitive_restart(prim);
+        for (int i = 0; i < count; i++) dst[i] = restart && src[i] == UINT8_MAX ? UINT16_MAX : src[i];
+        g_rp_kind_bytes[3] += (LONG64)bytes;
+        index_type = VK_INDEX_TYPE_UINT16;
+    } else {
+        g_rp_kind = 3;
+        buf_ref(indices, (uint64_t)count << t, (uint64_t)1 << t, &ib);
+        g_rp_kind = 4;
+    }
     vtx_switches();
     {   int64_t mv = (int64_t)index_max(indices, count, t) + base_vertex;
         vtx_need(mv > 0 ? (uint64_t)mv : 0, inst ? (uint64_t)base_inst + inst - 1 : (uint64_t)base_inst, 1); }
     { LONG64 t0 = tk(); int ok = draw_prepare(prim); g_tm[8] += tk() - t0; if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); return; } }
-    vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, index_type);
     if (passshot_drawlog()) printf("nvn_vk_count:   elements: %d indices, base vertex %d, %u instances from %u\n", count, base_vertex, inst, base_inst);
     occ_draw();
     vkCmdDrawIndexed(R.cmd, (uint32_t)count, inst, 0, base_vertex, base_inst);
@@ -3931,7 +4015,14 @@ static void vk_submit(void *arg) {
     g_batch_no++;
     if (g_scan_on) {                               /* what this batch will need goes to the workers before it is replayed */
         if (mt_on()) scan_async_start(j->handles, j->count);      /* STRIKERS_VK_MT=1: beside the replay, on its own thread */
-        else { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }
+        else {
+            LONG64 ts = tk();
+            Scan s;
+            scan_begin(&s);
+            for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s);
+            scan_publish(&s);
+            g_tm[9] += tk() - ts;
+        }
     }
     for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
     scan_async_wait();
@@ -4790,7 +4881,7 @@ static void vkd_init(void) {
 #define X(n) n = (PFN_##n)vkGetDeviceProcAddr(V.device, #n); if (!n) vkd_fail("the device has no " #n);
     VKD(X)
 #undef X
-    vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
+    if (D.has_vids) vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
     if (D.has_push) { vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(V.device, "vkCmdPushDescriptorSetKHR"); if (!vkCmdPushDescriptorSetKHR) D.has_push = 0; }
     if (D.has_eds3) {
 #define X3(n) n = (PFN_##n)vkGetDeviceProcAddr(V.device, #n); if (!n) vkd_fail("the device has VK_EXT_extended_dynamic_state3 but no " #n);
@@ -4831,6 +4922,26 @@ static void vkd_init(void) {
     cmd_wait_all();
     CreateDirectoryA("../cache/vk", NULL);
     prewarm_start();
+#ifndef _WIN32
+    if (!D.has_vids && getenv("STRIKERS_VK_SELFTEST")) {
+        VStage stage = {0};
+        stage.mod = module_from_glsl(0, "#version 460\nlayout(location=0) in vec2 point; void main() { gl_Position = vec4(point, 0, 1); }\n",
+                                     "fixed vertex input self-test", &g_spv_unused, NULL);
+        if (!stage.mod) vkd_fail("fixed vertex input test shader could not compile");
+        static const VkFormat red = VK_FORMAT_R8G8B8A8_UNORM;
+        Pipe pipe = {.vs = &stage, .k = {.sample_mask = 0xffffffffu, .topo_class = 2, .ncolor = 1,
+                     .cfmt = {red}, .samples = 1, .poly = 2, .logic = 3, .binding_count = 1,
+                     .attribute_count = 1, .bindings = {{0, 8, VK_VERTEX_INPUT_RATE_VERTEX}},
+                     .attributes = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}}}};
+        pipe_build(&pipe);
+        vkDestroyPipeline(V.device, pipe.p, NULL);
+        vkDestroyPipelineLayout(V.device, pipe.layout, NULL);
+        vkDestroyDescriptorSetLayout(V.device, pipe.dl[0], NULL);
+        vkDestroyDescriptorSetLayout(V.device, pipe.dl[1], NULL);
+        vkDestroyShaderModule(V.device, stage.mod, NULL);
+        printf("nvn_vk: fixed vertex input pipeline self-test passed\n");
+    }
+#endif
     wd_start();
     printf("nvn_vk: drawing part ready: %d command buffers in flight, stream ring %llu MB, %u memory types; debug checks %s\n", NSLOT, (unsigned long long)(R.ring_size >> 20), (unsigned)D.mp.memoryTypeCount, D.debug ? "on" : "off (STRIKERS_VK_DEBUG=1)");
     astc_gpu_init(D.f2.features.textureCompressionASTC_LDR != 0);     /* astc_gpu.inc */

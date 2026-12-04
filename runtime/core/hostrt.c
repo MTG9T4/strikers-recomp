@@ -3,11 +3,21 @@
  * Adapted for Strikers; see docs/phase2-runtime.md. */
 /* Host runtime for the fully lifted game: image loader, relocation, indirect
  * call dispatch, import dispatch with tracing, and crash reporting. */
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE                     /* Linux: REG_RIP and friends in ucontext_t; must come before the first libc header */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
-#include <windows.h>
+#include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
+#ifdef PLAT_POSIX
+#include <signal.h>
+#include <dlfcn.h>
+#if defined(PLAT_LINUX)
+#include <execinfo.h>
+#endif
+#endif
 
 /* the image constants come from build/gen/image.h (generated from the dump) */
 #define FILE_OFF 0x1000ULL
@@ -234,18 +244,32 @@ Ctx *host_exchange_context(Ctx *c) { Ctx *old = t_cur_ctx; t_cur_ctx = c; return
 static uint64_t g_watch_lo, g_watch_hi, g_watch_page, g_watch_off;
 static volatile LONG g_watch_lines;
 static __declspec(thread) int t_watch_step, t_watch_hit;
-static void watch_where(const char *what, CONTEXT *cx) {
-    Ctx *c = t_cur_ctx;
+/* The host module holding `pc` (its file name without folders) and its load address, for module + offset lines. */
+static const char *host_module_of(uintptr_t pc, char *mod, size_t n, uintptr_t *base) {
+    snprintf(mod, n, "?");
+    *base = 0;
+#ifdef _WIN32
     HMODULE m = NULL;
-    char mod[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)pc, &m) && m) GetModuleFileNameA(m, mod, (DWORD)n);
+    *base = (uintptr_t)m;
+#else
+    Dl_info di;                              /* dladdr: the image that holds pc (main program or a shared library) */
+    if (dladdr((const void *)pc, &di) && di.dli_fbase) { snprintf(mod, n, "%s", di.dli_fname ? di.dli_fname : "?"); *base = (uintptr_t)di.dli_fbase; }
+#endif
+    const char *b1 = strrchr(mod, '\\'), *b2 = strrchr(mod, '/'), *b = b1 > b2 ? b1 : b2;
+    return b ? b + 1 : mod;
+}
+static void watch_where(const char *what, uintptr_t pc, Ctx *c) {
+    char mod[MAX_PATH];
+    uintptr_t base;
     if (InterlockedIncrement(&g_watch_lines) > 400) return;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)cx->Rip, &m) && m) GetModuleFileNameA(m, mod, sizeof mod);
-    const char *base = strrchr(mod, '\\');
+    const char *bn = host_module_of(pc, mod, sizeof mod, &base);
     printf("watch: %s heap+0x%llx..: %016llx %016llx | guest f_%llx lr %llx | host %s+0x%llx | thread %lu\n", what,
            (unsigned long long)g_watch_off, (unsigned long long)rd64(g_watch_lo), (unsigned long long)rd64(g_watch_lo + 8),
-           (unsigned long long)(c ? c->fn : 0), (unsigned long long)(c ? c->x[30] : 0), base ? base + 1 : mod, (unsigned long long)(cx->Rip - (uintptr_t)m), GetCurrentThreadId());
+           (unsigned long long)(c ? c->fn : 0), (unsigned long long)(c ? c->x[30] : 0), bn, (unsigned long long)(pc - base), (unsigned long)GetCurrentThreadId());
     fflush(stdout);
 }
+#ifdef _WIN32
 static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     DWORD old;
@@ -262,23 +286,140 @@ static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
         if (t_watch_hit) {                      /* only writes that change the watched bytes (a loop rewriting one value would fill the log) */
             static uint64_t last[2] = {~0ull, ~0ull};
             uint64_t now0 = rd64(g_watch_lo), now1 = rd64(g_watch_lo + 8);
-            if (now0 != last[0] || now1 != last[1]) { last[0] = now0; last[1] = now1; watch_where("write", ep->ContextRecord); }
+            if (now0 != last[0] || now1 != last[1]) { last[0] = now0; last[1] = now1; watch_where("write", (uintptr_t)ep->ContextRecord->Rip, t_cur_ctx); }
         }
         VirtualProtect((void *)(uintptr_t)g_watch_page, 0x1000, PAGE_READONLY, &old);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+/* POSIX: the same through signals (host_signal below calls watch_signal first). Host pages may be 16 KB (Apple Silicon),
+ * so the protected page is the host page around the range. x86-64 single-steps the write with the trap flag as Windows
+ * does. arm64 has no single step for user code: the fault notes where it came from, opens the page, and a small thread
+ * protects it again about a millisecond later and logs the change against the noted writer (writes by other threads in
+ * that window are logged against it too). */
+typedef struct { uintptr_t pc, fp, sp, lr; int write; } HostRegs;   /* write: 1 write, 0 read, -1 unknown */
+static void host_regs(void *ucv, HostRegs *r) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    memset(r, 0, sizeof *r);
+    r->write = -1;
+    if (!uc) return;
+#if defined(__APPLE__) && defined(__aarch64__)
+    r->pc = (uintptr_t)uc->uc_mcontext->__ss.__pc; r->fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+    r->sp = (uintptr_t)uc->uc_mcontext->__ss.__sp; r->lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+    uint32_t esr = uc->uc_mcontext->__es.__esr, ec = esr >> 26;
+    if (ec == 0x24 || ec == 0x25) r->write = (int)((esr >> 6) & 1);        /* data abort: ESR.WnR */
+#elif defined(__APPLE__) && defined(__x86_64__)
+    r->pc = (uintptr_t)uc->uc_mcontext->__ss.__rip; r->fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp; r->sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+    if (uc->uc_mcontext->__es.__trapno == 14) r->write = (int)((uc->uc_mcontext->__es.__err >> 1) & 1);   /* page fault error code bit 1 */
+#elif defined(__linux__) && defined(__aarch64__)
+    r->pc = (uintptr_t)uc->uc_mcontext.pc; r->fp = (uintptr_t)uc->uc_mcontext.regs[29];
+    r->sp = (uintptr_t)uc->uc_mcontext.sp; r->lr = (uintptr_t)uc->uc_mcontext.regs[30];
+    {   /* the kernel appends records to __reserved; ESR_MAGIC carries the fault syndrome (asm/sigcontext.h, spelled out here) */
+        const unsigned char *p = (const unsigned char *)uc->uc_mcontext.__reserved, *end = p + sizeof uc->uc_mcontext.__reserved;
+        while (p + 8 <= end) {
+            uint32_t magic, size; memcpy(&magic, p, 4); memcpy(&size, p + 4, 4);
+            if (!magic || size < 8) break;
+            if (magic == 0x45535201u && size >= 16) {
+                uint64_t esr; memcpy(&esr, p + 8, 8);
+                uint32_t ec = (uint32_t)(esr >> 26) & 0x3f;
+                if (ec == 0x24 || ec == 0x25) r->write = (int)((esr >> 6) & 1);
+                break;
+            }
+            p += size;
+        }
+    }
+#elif defined(__linux__) && defined(__x86_64__)
+    r->pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP]; r->fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP]; r->sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+    if (uc->uc_mcontext.gregs[REG_TRAPNO] == 14) r->write = (int)((uc->uc_mcontext.gregs[REG_ERR] >> 1) & 1);
+#endif
+}
+#if defined(__x86_64__)
+static void host_set_trap_flag(void *ucv, int on) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+#if defined(__APPLE__)
+    if (on) uc->uc_mcontext->__ss.__rflags |= 0x100; else uc->uc_mcontext->__ss.__rflags &= ~0x100ull;
+#else
+    if (on) uc->uc_mcontext.gregs[REG_EFL] |= 0x100; else uc->uc_mcontext.gregs[REG_EFL] &= ~0x100ll;
+#endif
+}
+#else
+static volatile LONG g_watch_open;               /* arm64: the page is writable until the re-arm thread closes it */
+static uintptr_t g_watch_pc;                      /* the writer that opened it */
+static Ctx *g_watch_ctx;
+static void *watch_rearm_thread(void *arg) {
+    (void)arg;
+    static uint64_t last[2] = {~0ull, ~0ull};
+    for (;;) {
+        Sleep(1);
+        if (!g_watch_open) continue;
+        mprotect((void *)(uintptr_t)g_watch_page, (size_t)sysconf(_SC_PAGESIZE), PROT_READ);
+        uintptr_t pc = g_watch_pc; Ctx *c = g_watch_ctx;
+        int hit = g_watch_open == 2;
+        g_watch_open = 0;
+        uint64_t now0 = rd64(g_watch_lo), now1 = rd64(g_watch_lo + 8);
+        if (hit && (now0 != last[0] || now1 != last[1])) { last[0] = now0; last[1] = now1; watch_where("write (about 1 ms after)", pc, c); }
+    }
+    return NULL;
+}
+#endif
+static int watch_signal(int sig, siginfo_t *si, void *uc) {
+    HostRegs r;
+    size_t psz = (size_t)sysconf(_SC_PAGESIZE);
+#if defined(__x86_64__)
+    if (sig == SIGTRAP && t_watch_step) {
+        t_watch_step = 0;
+        host_set_trap_flag(uc, 0);           /* Windows clears the trap flag itself; a signal frame keeps it */
+        host_regs(uc, &r);
+        if (t_watch_hit) {
+            static uint64_t last[2] = {~0ull, ~0ull};
+            uint64_t now0 = rd64(g_watch_lo), now1 = rd64(g_watch_lo + 8);
+            if (now0 != last[0] || now1 != last[1]) { last[0] = now0; last[1] = now1; watch_where("write", r.pc, t_cur_ctx); }
+        }
+        mprotect((void *)(uintptr_t)g_watch_page, psz, PROT_READ);
+        return 1;
+    }
+#endif
+    if ((sig != SIGSEGV && sig != SIGBUS) || ((uintptr_t)si->si_addr & ~(uintptr_t)(psz - 1)) != g_watch_page) return 0;
+    host_regs(uc, &r);
+    if (r.write == 0) return 0;               /* a read of a read-only page is not a watch hit */
+    uint64_t a = (uint64_t)(uintptr_t)si->si_addr;
+    mprotect((void *)(uintptr_t)g_watch_page, psz, PROT_READ | PROT_WRITE);
+#if defined(__x86_64__)
+    t_watch_hit = a >= g_watch_lo && a < g_watch_hi;
+    t_watch_step = 1;
+    host_set_trap_flag(uc, 1);
+#else
+    g_watch_pc = r.pc; g_watch_ctx = t_cur_ctx;
+    g_watch_open = a >= g_watch_lo && a < g_watch_hi ? 2 : 1;
+#endif
+    return 1;
+}
+static void install_crash_handlers(void);
+#endif
 void strikers_watch_arm(uint8_t *heap, uint64_t heap_size) {
     const char *e = getenv("STRIKERS_WATCH");
     if (!e || g_watch_page) return;
     char *end;
     uint64_t off = strtoull(e, &end, 0), len = *end == ',' ? strtoull(end + 1, NULL, 0) : 8;
     if (off + len > heap_size || len == 0 || ((off + len - 1) & ~0xfffull) != (off & ~0xfffull)) { printf("watch: STRIKERS_WATCH=%s is not one range inside one page of the heap\n", e); return; }
+#ifdef _WIN32
     g_watch_off = off; g_watch_lo = (uint64_t)(uintptr_t)heap + off; g_watch_hi = g_watch_lo + len; g_watch_page = g_watch_lo & ~0xfffull;
     AddVectoredExceptionHandler(1, watch_veh);
     DWORD old;
     VirtualProtect((void *)(uintptr_t)g_watch_page, 0x1000, PAGE_READONLY, &old);
+#else
+    uint64_t psz = (uint64_t)sysconf(_SC_PAGESIZE);
+    g_watch_off = off; g_watch_lo = (uint64_t)(uintptr_t)heap + off; g_watch_hi = g_watch_lo + len;
+    if ((g_watch_lo & ~(psz - 1)) != ((g_watch_hi - 1) & ~(psz - 1))) { printf("watch: STRIKERS_WATCH=%s crosses a %llu-byte host page\n", e, (unsigned long long)psz); return; }
+    install_crash_handlers();                /* watch_signal runs inside them (no-op when runtime_init has installed them) */
+#if !defined(__x86_64__)
+    { pthread_t t; pthread_create(&t, NULL, watch_rearm_thread, NULL); pthread_detach(t); }
+#endif
+    g_watch_page = g_watch_lo & ~(psz - 1);
+    mprotect((void *)(uintptr_t)g_watch_page, (size_t)psz, PROT_READ);
+#endif
     printf("watch: armed on heap+0x%llx, %llu bytes\n", (unsigned long long)off, (unsigned long long)len);
 }
 
@@ -520,13 +661,23 @@ void guest_trap(const char *what, uint64_t addr) {
     const char *tn = guest_thread_name_of(GetCurrentThreadId());
     printf("\nGUEST TRAP: %s (0x%llx), on thread %s\n", what, (unsigned long long)addr, tn ? tn : "main (or a host thread)");
     trace_printf("GUEST TRAP: %s (0x%llx)\n", what, (unsigned long long)addr);
+#ifdef _WIN32
     RaiseException(0xE0000001, 0, 0, NULL);
+#else
+    fflush(stdout);
+    raise(SIGTRAP);                          /* a debugger stops here; otherwise host_signal reports the stacks and exits with 4, as crash_filter does */
+#endif
     report_and_exit(2);
 }
 void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) {
     printf("\nUNTRANSLATED INSTRUCTION at 0x%llx: %08x (%s)\n", (unsigned long long)pc, insn, what);
     trace_printf("UNTRANSLATED INSTRUCTION at 0x%llx: %08x (%s)\n", (unsigned long long)pc, insn, what);
+#ifdef _WIN32
     RaiseException(0xE0000002, 0, 0, NULL);
+#else
+    fflush(stdout);
+    raise(SIGTRAP);
+#endif
     report_and_exit(3);
 }
 void guest_svc(Ctx *c, uint32_t number) {
@@ -534,21 +685,8 @@ void guest_svc(Ctx *c, uint32_t number) {
     if (!os_dispatch_svc(c, number)) guest_trap("unsupported svc (direct kernel call)", number);
 }
 
-static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
-    EXCEPTION_RECORD *er = ep->ExceptionRecord;
-    printf("\nHOST EXCEPTION 0x%08lx at host address %p\n", er->ExceptionCode, er->ExceptionAddress);
-    {   /* name the module and its offset, so the address can be looked up in the linker map (build_exe.py writes
-         * <exe>.map next to the exe) even with address-space randomisation */
-        HMODULE m = NULL;
-        char mod[MAX_PATH] = "?";
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               (LPCSTR)er->ExceptionAddress, &m) && m) GetModuleFileNameA(m, mod, sizeof mod);
-        printf("  in %s at offset 0x%llx\n", mod, (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)m));
-    }
-    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
-        printf("  %s address 0x%llx\n", er->ExceptionInformation[0] == 1 ? "writing" : "reading",
-               (unsigned long long)er->ExceptionInformation[1]);
-    dump_guest_registers();
+/* debug aid shared by the crash reports of both hosts */
+static void crash_dump_guest_memory(void) {
     if (getenv("STRIKERS_CRASH_DUMP") && t_cur_ctx) {   /* debug aid: what the guest registers point to (STRIKERS_CRASH_DUMP=<bytes>, 1 = 0x60) */
         int dlen = (int)strtol(getenv("STRIKERS_CRASH_DUMP"), NULL, 0);
         if (dlen < 0x60) dlen = 0x60;
@@ -592,6 +730,25 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
 #undef READABLE
         }
     }
+}
+
+#ifdef _WIN32
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    printf("\nHOST EXCEPTION 0x%08lx at host address %p\n", er->ExceptionCode, er->ExceptionAddress);
+    {   /* name the module and its offset, so the address can be looked up in the linker map (build_exe.py writes
+         * <exe>.map next to the exe) even with address-space randomisation */
+        HMODULE m = NULL;
+        char mod[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)er->ExceptionAddress, &m) && m) GetModuleFileNameA(m, mod, sizeof mod);
+        printf("  in %s at offset 0x%llx\n", mod, (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)m));
+    }
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        printf("  %s address 0x%llx\n", er->ExceptionInformation[0] == 1 ? "writing" : "reading",
+               (unsigned long long)er->ExceptionInformation[1]);
+    dump_guest_registers();
+    crash_dump_guest_memory();
     {   /* the host frames too (module + offset; tools/lifter/mapaddr.py names them from the exe's map) */
         CONTEXT hc = *ep->ContextRecord;
         printf("host call stack (innermost first):\n");
@@ -635,6 +792,122 @@ static LONG WINAPI fatal_diagnostic(EXCEPTION_POINTERS *ep) {
     if (code == 0xc0000374 || code == 0xc0000409) crash_filter(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+/* POSIX crash reports: signal handlers in place of the unhandled-exception filter, the same report as crash_filter.
+ * Chaining with plat_posix.c (PLAT_TRY): its SIGSEGV/SIGBUS handler is installed before runtime_init and saved here as
+ * the previous action. A fault that is not a STRIKERS_WATCH hit goes to it first: inside a PLAT_TRY block it siglongjmps
+ * out and never returns; when it returns, no guard wanted the fault and it is a crash. */
+static struct sigaction g_prev_act[NSIG];
+static volatile LONG g_crash_tid;
+static int g_handlers_on;
+static const char *signal_name(int sig) {
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV (access violation)"; case SIGBUS: return "SIGBUS (bus error / protection)";
+    case SIGILL: return "SIGILL (illegal instruction)"; case SIGFPE: return "SIGFPE (arithmetic)";
+    case SIGTRAP: return "SIGTRAP (breakpoint / guest trap)"; case SIGABRT: return "SIGABRT (abort)";
+    default: return "signal";
+    }
+}
+/* Return addresses of the host stack, innermost first, from the interrupted registers: the frame-pointer chain
+ * ({fp, lr} records; Apple's ABIs always keep it). Bounded to 64 MB above sp so a stray fp cannot wander off the stack. */
+int host_stack_frames(void *uc, uintptr_t *out, int max) {
+    HostRegs r;
+    host_regs(uc, &r);
+    int n = 0;
+    if (!r.pc) return 0;
+    out[n++] = r.pc;
+#if defined(__aarch64__)
+    const uintptr_t mask = 0x00007fffffffffffull;          /* drop pointer-authentication bits, if any */
+    if (r.lr && n < max) out[n++] = r.lr & mask;           /* a leaf has not stored its lr in a frame record */
+#else
+    const uintptr_t mask = ~(uintptr_t)0;
+#endif
+    uintptr_t fp = r.fp, lo = r.sp ? r.sp : r.fp;
+    while (n < max && fp && !(fp & 7) && fp >= lo && fp - lo < (64u << 20)) {
+        uintptr_t nfp = ((const uintptr_t *)fp)[0], ret = ((const uintptr_t *)fp)[1] & mask;
+        if (!ret) break;
+        if (!(n == 2 && ret == out[1])) out[n++] = ret;     /* the lr is also the first record when the function made one */
+        if (nfp <= fp) break;
+        fp = nfp;
+    }
+    return n;
+}
+static void crash_report(int sig, siginfo_t *si, void *uc) {
+    LONG me = (LONG)GetCurrentThreadId();
+    LONG owner = InterlockedCompareExchange(&g_crash_tid, me, 0);
+    if (owner == me) { static const char m[] = "\nfault inside the crash report\n"; (void)!write(2, m, sizeof m - 1); _exit(4); }
+    if (owner) for (;;) Sleep(1000);       /* another thread is reporting and will end the process */
+    HostRegs r;
+    host_regs(uc, &r);
+    char mod[MAX_PATH];
+    uintptr_t base;
+    printf("\nHOST EXCEPTION %s at host address %p\n", signal_name(sig), (void *)r.pc);
+    {   /* module and offset, for the linker map / atos even with address-space randomisation */
+        const char *bn = host_module_of(r.pc, mod, sizeof mod, &base);
+        printf("  in %s at offset 0x%llx\n", bn, (unsigned long long)(r.pc - base));
+    }
+    if (sig == SIGSEGV || sig == SIGBUS)
+        printf("  %s address 0x%llx\n", r.write == 1 ? "writing" : r.write == 0 ? "reading" : "accessing", (unsigned long long)(uintptr_t)si->si_addr);
+    dump_guest_registers();
+    crash_dump_guest_memory();
+    uintptr_t frames[400];
+    int n = host_stack_frames(uc, frames, 400);
+#if defined(PLAT_LINUX)
+    if (n < 4) {                             /* built without frame pointers: glibc's unwinder (starts in this handler) */
+        void *bt[400];
+        int k = backtrace(bt, 400);
+        for (n = 0; n < k; n++) frames[n] = (uintptr_t)bt[n];
+    }
+#endif
+    printf("host call stack (innermost first):\n");
+    for (int d = 0; d < n && d < 16; d++) {
+        const char *bn = host_module_of(frames[d], mod, sizeof mod, &base);
+        printf("  %s+0x%llx\n", bn, (unsigned long long)(frames[d] - base));
+    }
+    printf("guest call stack (innermost first):\n");
+    uint64_t last = 0;
+    for (int d = 0, shown = 0; d < n && shown < 40; d++) {
+        uint64_t g = guest_function_of(frames[d]);
+        if (g && g != last) { printf("  f_%llx\n", (unsigned long long)g); shown++; last = g; }
+    }
+    report_and_exit(4);
+}
+static int chain_previous(int sig, siginfo_t *si, void *uc) {
+    struct sigaction *p = &g_prev_act[sig];
+    if (p->sa_flags & SA_SIGINFO) { if (p->sa_sigaction) { p->sa_sigaction(sig, si, uc); return 1; } return 0; }
+    if (p->sa_handler == SIG_DFL || p->sa_handler == SIG_IGN || !p->sa_handler) return 0;
+    p->sa_handler(sig);
+    return 1;
+}
+static void host_signal(int sig, siginfo_t *si, void *uc) {
+    int saved_errno = errno;
+    if (g_watch_page && watch_signal(sig, si, uc)) { errno = saved_errno; return; }
+    if (g_crash_tid != (LONG)GetCurrentThreadId()) chain_previous(sig, si, uc);   /* PLAT_TRY: does not return when the fault is guarded */
+    crash_report(sig, si, uc);
+}
+static void install_crash_handlers(void) {
+    if (g_handlers_on) return;
+    g_handlers_on = 1;
+    {   /* an alternate stack, so a host stack overflow on the main thread still gets its report */
+        static char alt[256 * 1024];
+        stack_t ss; memset(&ss, 0, sizeof ss);
+        ss.ss_sp = alt; ss.ss_size = sizeof alt;
+        sigaltstack(&ss, NULL);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = host_signal;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    /* SIGABRT only with STRIKERS_FATAL_DIAG, as on Windows, where abort() and heap corruption skip the filter */
+    int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, getenv("STRIKERS_FATAL_DIAG") ? SIGABRT : 0};
+    for (int i = 0; i < (int)(sizeof sigs / sizeof sigs[0]); i++) {
+        if (!sigs[i]) continue;
+        sigaction(sigs[i], &sa, &g_prev_act[sigs[i]]);
+        if ((g_prev_act[sigs[i]].sa_flags & SA_SIGINFO) && g_prev_act[sigs[i]].sa_sigaction == host_signal) g_prev_act[sigs[i]].sa_handler = SIG_DFL;
+    }
+}
+#endif
 
 /* ---------------------------------------------------------------- loader */
 void runtime_init(const char *elf, const char *trace_path) {
@@ -654,8 +927,12 @@ void runtime_init(const char *elf, const char *trace_path) {
                (void *)g_by_host[0].fn, (void *)g_by_host[fn_table_count - 1].fn);
     }
     g_trace = fopen(trace_path, "w");
+#ifdef _WIN32
     SetUnhandledExceptionFilter(crash_filter);
     if (getenv("STRIKERS_FATAL_DIAG")) AddVectoredExceptionHandler(0, fatal_diagnostic);
+#else
+    install_crash_handlers();
+#endif
 
     void *mem = VirtualAlloc((void *)GUEST_BASE, IMAGE_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (mem != (void *)GUEST_BASE) { fprintf(stderr, "cannot map guest image at 0x%llx\n", GUEST_BASE); exit(1); }
@@ -716,39 +993,101 @@ void runtime_init(const char *elf, const char *trace_path) {
  *   STRIKERS_AUDIT_COUNTS=<f> at exit, write the call count of every import and run-time host function. */
 
 /* 0 = real code; 1 = empty body; 2 = only stores constants (x0 := *x0 when *sets_x0) */
+#if defined(__aarch64__)
+int audit_trivial(ImportFn fn, long long *x0, int *sets_x0) {
+    /* arm64 hosts (Apple Silicon, Linux arm64): Ctx * arrives in x0. Constants come from MOVZ/MOVN/MOVK (or xzr) and
+     * are stored at [x0 + offset] with STR/STUR/STP, or zero vectors (MOVI #0) with STR/STP q; then RET. */
+    const uint32_t *p = (const uint32_t *)(const void *)fn;
+    uint64_t reg[32] = {0};
+    unsigned known = 0, vzero = 0;            /* bit n: x[n] / v[n] holds a known constant / zero */
+    int stores = 0;
+    *x0 = 0; *sets_x0 = 0;
+    if (!p) return 0;
+    for (int hop = 0; hop < 4 && (p[0] & 0xFC000000u) == 0x14000000u; hop++) p += ((int32_t)(p[0] << 6)) >> 6;   /* B (thunk / tail jump) */
+    for (int step = 0; step < 16; step++, p++) {
+        uint32_t i = *p, rd = i & 31, rn = (i >> 5) & 31;
+        if (i == 0xD65F03C0u || i == 0xD65F0BFFu) return stores ? 2 : 1;                       /* ret, retaa */
+        if (i == 0xD503201Fu || i == 0xD503245Fu || i == 0xD503233Fu || i == 0xD50323BFu) continue;   /* nop, bti c, paciasp, autiasp */
+        if ((i & 0x1F800000u) == 0x12800000u) {                                                  /* MOVN / MOVZ / MOVK */
+            uint32_t opc = (i >> 29) & 3, sh = ((i >> 21) & 3) * 16;
+            uint64_t imm = (uint64_t)((i >> 5) & 0xFFFF) << sh, v;
+            if (opc == 1) return 0;
+            if (rd == 0) return 0;                                                               /* x0 itself changes: give up */
+            if (opc == 0) v = ~imm; else if (opc == 2) v = imm;
+            else { if (!(known >> rd & 1)) return 0; v = (reg[rd] & ~((uint64_t)0xFFFF << sh)) | imm; }
+            if (!(i >> 31)) v = (uint32_t)v;
+            reg[rd] = v; known |= 1u << rd; continue;
+        }
+        if ((i & 0xFFFFFFE0u) == 0x6F00E400u) { vzero |= 1u << rd; continue; }                   /* movi vN.2d, #0 */
+        {   /* stores based on x0 */
+            int size = 0, rt2 = -1, vec = 0; long long off = 0;
+            if ((i & 0xBFC00000u) == 0xB9000000u) { size = (i >> 30) & 1 ? 8 : 4; off = (long long)((i >> 10) & 0xFFF) * size; }   /* STR (unsigned offset) */
+            else if ((i & 0xBFE00C00u) == 0xB8000000u) { size = (i >> 30) & 1 ? 8 : 4; off = ((int32_t)(i << 11)) >> 23; }        /* STUR */
+            else if ((i & 0x7FC00000u) == 0x29000000u) { size = i >> 31 ? 8 : 4; rt2 = (int)((i >> 10) & 31); off = (long long)(((int32_t)(i << 10)) >> 25) * size; }   /* STP */
+            else if ((i & 0xFFC00000u) == 0x3D800000u) { size = 16; vec = 1; off = (long long)((i >> 10) & 0xFFF) * 16; }          /* STR q */
+            else if ((i & 0xFFC00000u) == 0xAD000000u) { size = 16; vec = 1; rt2 = (int)((i >> 10) & 31); off = (long long)(((int32_t)(i << 10)) >> 25) * 16; }   /* STP q */
+            else return 0;
+            if (rn != 0) return 0;
+            int regs[2] = {(int)rd, rt2};
+            for (int k = 0; k < 2; k++) {
+                int t = regs[k];
+                if (t < 0) continue;
+                uint64_t v;
+                if (vec) { if (!(vzero >> t & 1)) return 0; v = 0; }
+                else if (t == 31) v = 0;                                                         /* xzr / wzr */
+                else if (known >> t & 1) v = reg[t];
+                else return 0;
+                if (!vec && off + k * size == 0) { *x0 = size == 8 ? (long long)v : (long long)(uint32_t)v; *sets_x0 = 1; }
+                stores++;
+            }
+        }
+    }
+    return 0;
+}
+#else
+/* x86-64: the first argument (Ctx *) is rcx on Windows and rdi under the System V ABI (Linux, macOS on Intel);
+ * AT_ARG(mod) is the ModRM byte addressing [arg + disp] with that mod. */
+#ifdef _WIN32
+#define AT_ARG(mod) ((mod) | 1)
+#else
+#define AT_ARG(mod) ((mod) | 7)
+#endif
 int audit_trivial(ImportFn fn, long long *x0, int *sets_x0) {
     const unsigned char *p = (const unsigned char *)fn;
     int stores = 0;
     long long rax = 0;
     *x0 = 0; *sets_x0 = 0;
     if (!p) return 0;
+    if (p[0] == 0xF3 && p[1] == 0x0F && p[2] == 0x1E && p[3] == 0xFA) p += 4;             /* endbr64 (CET builds) */
     for (int hop = 0; hop < 4 && p[0] == 0xE9; hop++) p = p + 5 + *(const int *)(p + 1);      /* linker thunk / tail jump */
     for (int step = 0; step < 12; step++) {
         const unsigned char *q = p;
         int w = 0;
         if (q[0] == 0xC3) return stores ? 2 : 1;
         if (q[0] == 0x48) { w = 1; q++; }
-        if (q[0] == 0xC7 && (q[1] == 0x01 || q[1] == 0x41 || q[1] == 0x81)) {                   /* mov [rcx+d], imm32 */
+        if (q[0] == 0xC7 && (q[1] == AT_ARG(0x00) || q[1] == AT_ARG(0x40) || q[1] == AT_ARG(0x80))) {                   /* mov [rcx+d], imm32 */
             long long disp = 0;
             int modrm = q[1];
             q += 2;
-            if (modrm == 0x41) { disp = (signed char)q[0]; q += 1; } else if (modrm == 0x81) { disp = *(const int *)q; q += 4; }
+            if (modrm == AT_ARG(0x40)) { disp = (signed char)q[0]; q += 1; } else if (modrm == AT_ARG(0x80)) { disp = *(const int *)q; q += 4; }
             if (disp == 0) { *x0 = w ? (long long)*(const int *)q : (long long)*(const unsigned *)q; *sets_x0 = 1; }
             q += 4; stores++; p = q; continue;
         }
-        if (w && q[0] == 0x83 && q[1] == 0x21 && q[2] == 0x00) { *x0 = 0; *sets_x0 = 1; stores++; p = q + 3; continue; }   /* and qword [rcx], 0 */
+        if (w && q[0] == 0x83 && q[1] == AT_ARG(0x20) && q[2] == 0x00) { *x0 = 0; *sets_x0 = 1; stores++; p = q + 3; continue; }   /* and qword [rcx], 0 */
         if (w && q[0] == 0xB8) { rax = *(const long long *)(q + 1); p = q + 9; continue; }      /* movabs rax, imm64 */
         if (!w && q[0] == 0xB8) { rax = *(const unsigned *)(q + 1); p = q + 5; continue; }      /* mov eax, imm32 */
         if (!w && q[0] == 0x31 && q[1] == 0xC0) { rax = 0; p = q + 2; continue; }               /* xor eax, eax */
-        if (w && q[0] == 0x89 && q[1] == 0x01) { *x0 = rax; *sets_x0 = 1; stores++; p = q + 2; continue; }   /* mov [rcx], rax */
+        if (w && q[0] == 0x89 && q[1] == AT_ARG(0x00)) { *x0 = rax; *sets_x0 = 1; stores++; p = q + 2; continue; }   /* mov [rcx], rax */
         if (!w && q[0] == 0x0F && q[1] == 0x57 && q[2] == 0xC0) { p = q + 3; continue; }        /* xorps xmm0, xmm0 */
-        if (!w && q[0] == 0x0F && (q[1] == 0x11 || q[1] == 0x29) && (q[2] == 0x41 || q[2] == 0x81)) {   /* movups/movaps [rcx+d], xmm0 */
-            p = q + (q[2] == 0x41 ? 4 : 7); stores++; continue;
+        if (!w && q[0] == 0x0F && (q[1] == 0x11 || q[1] == 0x29) && (q[2] == AT_ARG(0x40) || q[2] == AT_ARG(0x80))) {   /* movups/movaps [rcx+d], xmm0 */
+            p = q + (q[2] == AT_ARG(0x40) ? 4 : 7); stores++; continue;
         }
         return 0;
     }
     return 0;
 }
+#undef AT_ARG
+#endif
 
 static int g_strict = -1;                  /* 0 off, 1 stop, 2 report */
 static int g_audit_started, g_audit_hostfn_bad;   /* before audit_startup, host-function findings are only counted, so the whole list is printed */
@@ -783,7 +1122,12 @@ static void audit_hostfn(const char *name, ImportFn fn) {
 
 static void audit_write(const char *path, int with_counts) {
     FILE *f = fopen(path, "w");
+#ifdef _WIN32
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+#else
+    uintptr_t base = 0;                        /* RVAs from the image that holds this code (dladdr; a dlopen handle is not an address) */
+    { Dl_info di; if (dladdr((const void *)(uintptr_t)&runtime_init, &di)) base = (uintptr_t)di.dli_fbase; }
+#endif
     if (!f) { printf("audit: cannot write %s\n", path); return; }
     fprintf(f, "# list\tname\tcalls\thandler_rva\tkind\tx0\tdata_redirect\n");
     for (int i = 0; i < dyn_sym_count; i++) {

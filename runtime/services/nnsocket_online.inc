@@ -16,6 +16,9 @@ static int on_error_code(void) {
     case WSAEADDRINUSE:return 98;case WSAEADDRNOTAVAIL:return 99;case WSAEMSGSIZE:return 90;
     case WSAENOBUFS:return 105;case WSAEACCES:return 13;case WSAEINVAL:return 22;
     case WSAENOTSOCK:return 9;case WSAEISCONN:return 106;case WSAESHUTDOWN:return 32;
+#ifndef _WIN32
+    case EPIPE:return 32;   /* BSD: a send after the peer or Shutdown closed the stream (Winsock's WSAESHUTDOWN/WSAECONNRESET) */
+#endif
     default:return 5;
     }
 }
@@ -36,6 +39,9 @@ static void on_socket(Ctx *c) {
         struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(0x7f000001);
         if(bind(native,(struct sockaddr *)&a,sizeof a))e=on_error_code();
         u_long nonblock=1;if(!e&&ioctlsocket(native,FIONBIO,&nonblock))e=on_error_code();
+#ifndef _WIN32
+        if(!e)svc_nosigpipe(native);
+#endif
     }
     if(!e){unsigned generation=O[fd].generation+1;O[fd]=(OnlineFd){native,1,type,(int)A1&0x800,0,30000,generation};printf("[online-socket] fd=%d type=%d loopback\n",fd,type);}
     else if(native!=INVALID_SOCKET)closesocket(native);
@@ -167,6 +173,10 @@ static void on_host(Ctx *c) {
  * connected TCP peer. No new Connect occurs in the TLS layer. */
 uintptr_t strikers_online_socket_duplicate(int fd) {
     SOCKET result=INVALID_SOCKET;AcquireSRWLockShared(&O_lock);
+#ifdef _WIN32
     if(on_valid(fd)&&O[fd].type==1&&O[fd].connected){WSAPROTOCOL_INFOA p;if(!WSADuplicateSocketA(O[fd].fd,GetCurrentProcessId(),&p))result=WSASocketA(FROM_PROTOCOL_INFO,FROM_PROTOCOL_INFO,FROM_PROTOCOL_INFO,&p,0,0);}
+#else
+    if(on_valid(fd)&&O[fd].type==1&&O[fd].connected){result=dup(O[fd].fd);if(result!=INVALID_SOCKET){svc_nosigpipe(result);fcntl(result,F_SETFD,FD_CLOEXEC);}}
+#endif
     ReleaseSRWLockShared(&O_lock);return (uintptr_t)result;
 }

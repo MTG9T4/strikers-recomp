@@ -81,6 +81,14 @@ def download(url, dst):
 
 def unpack_zip(arc, dst):
     """Unpack a zip or .tar.gz into dst, dropping a single top-level folder if the archive has one."""
+    if os.name == 'nt':
+        # Archive members can exceed MAX_PATH under a deeply nested checkout.
+        dst = os.path.abspath(dst)
+        if not dst.startswith('\\\\?\\'):
+            if dst.startswith('\\\\'):
+                dst = '\\\\?\\UNC\\' + dst[2:]
+            else:
+                dst = '\\\\?\\' + dst
     tmp = dst + '.tmp'
     shutil.rmtree(tmp, ignore_errors=True)
     if arc.endswith('.tar.gz'):

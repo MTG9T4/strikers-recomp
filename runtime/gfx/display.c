@@ -6,9 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <objbase.h>
 #include <mmsystem.h>
+#else
+#include "gfx_posix.h"                                  /* macOS and Linux: the window is SDL's (display_sdl.inc) */
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 #include "gfx_options.h"
@@ -30,6 +34,7 @@ static volatile LONG64 g_frames;
 void nvn_gl_start(void *hwnd);                        /* nvn_gl.c */
 void nvn_gl_report(FILE *out);
 void nvn_tl(int ev, int arg);                          /* nvn_gl.c: STRIKERS_FRAMETL timeline */
+void host_thread_name(const char *name);             /* os_threads.c */
 static uint64_t g_vsync_event;
 static LARGE_INTEGER g_freq;
 
@@ -64,6 +69,7 @@ void display_menu_hold(int on) { InterlockedExchange(&g_menu_hold, on); }
 int display_menu_held(void) { return g_menu_hold != 0; }     /* nvn_vk_watchdog.c: a game held on purpose (menu, guide) is not frozen */
 static int vsync_signal_ok(void) { return !g_menu_hold; }
 
+#ifdef _WIN32
 /* ---- the game's own art. This project ships none: setup reads the icon from the player's own dump and makes the icon file
  * and the start-up picture from it (installer/game_art.py) into build\game-art next to this program. Missing: plain window,
  * text start-up screen. */
@@ -129,6 +135,7 @@ static int splash_paint(HWND h) {
     EndPaint(h, &ps);
     return 1;
 }
+#endif
 
 /* TEST ONLY, STRIKERS_SPEED=<n>: the refresh clock (vsync_thread) runs n times faster, 60 x n refreshes a second (any number
  * > 0; 0 = 960 a second, as fast as the PC can run the game). The game waits for a refresh before each frame and steps
@@ -175,6 +182,7 @@ int oe_exit_request(void);                            /* nnmisc.c */
 static volatile LONG g_closing;
 int display_closing(void) { return g_closing != 0; }  /* Removed upstream game feature. */
 
+#ifdef _WIN32
 /* The window's mode (config\strikers_graphics.ini, gfx_options.c): windowed, borderless fullscreen, fullscreen (topmost), or the
  * default, a borderless window of the configured size (dragged anywhere to move it). F11, or a double-click in a borderless
  * window, switches between covering the monitor and the window; a window left by a mode that started covering the monitor
@@ -374,6 +382,9 @@ static DWORD WINAPI window_thread(LPVOID arg) {
     while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
     return 0;
 }
+#else
+#include "display_sdl.inc"                         /* the window on macOS and Linux: SDL3, run by the main thread */
+#endif
 
 /* ---- the monitor's own refresh (audit 02). The refresh clock below is QueryPerformanceCounter's 60 Hz; the monitor has a
  * clock of its own (this PC: 59.997 Hz). A frame reaches the screen at the monitor's first refresh after its present, so
@@ -385,6 +396,7 @@ static DWORD WINAPI window_thread(LPVOID arg) {
  * refresh clock ticks at the monitor's refreshes (every k-th at k x 60 Hz) instead of its own, so the game's steps and the
  * monitor stay in phase. Without a monitor refresh for 50 ms (monitor asleep, remote session) a tick comes from the clock.
  * STRIKERS_VBLANKSTAT=0: no monitor refresh thread at all (no lock, no statistics). */
+#ifdef _WIN32
 typedef UINT KmtHandle;
 typedef struct { HDC hdc; KmtHandle adapter; LUID luid; UINT source; } KmtOpenHdc;
 typedef struct { KmtHandle adapter; KmtHandle device; UINT source; } KmtWaitVblank;
@@ -392,12 +404,19 @@ static LONG (APIENTRY *p_kmt_wait)(const KmtWaitVblank *);
 static KmtWaitVblank g_kmt;
 static HMONITOR g_dvb_monitor;
 static LONG (APIENTRY *p_kmt_close)(const KmtHandle *);
+#endif
 static SRWLOCK g_dvb_srw = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_dvb_cv = CONDITION_VARIABLE_INIT;
 static volatile LONG64 g_dvb_n, g_dvb_t, g_dvb_period;   /* monitor refreshes seen, QPC of the last, QPC ticks per refresh (0: not known yet) */
 static volatile LONG g_dvb_k;                            /* > 0: the refresh clock follows every k-th monitor refresh */
 static volatile LONG64 g_dvb_missed;                     /* monitor refreshes the thread woke up too late for */
 static double g_dvb_hz;
+#ifndef _WIN32
+/* macOS and Linux: no wait for the monitor's refreshes (D3DKMT is Windows'). The refresh clock keeps its own 60 Hz and the
+ * display_vblank statistics are not collected (display_presented returns at once: g_dvb_period stays 0). */
+static int dvb_open(void) { return 0; }
+static DWORD WINAPI dvb_thread(LPVOID arg) { (void)arg; return 0; }
+#else
 static int dvb_open(void) {
     LONG (APIENTRY *open)(KmtOpenHdc *);
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
@@ -471,6 +490,7 @@ static DWORD WINAPI dvb_thread(LPVOID arg) {
         }
     }
 }
+#endif
 /* nvn_vk_draw.c, right after a frame's vkQueuePresentKHR (render thread): the monitor refresh it will be shown at, against the
  * refresh the game's clock gives it (frame_queued's rule). */
 static LONG64 g_pv_n, g_pv_err, g_pv_dropped, g_pv_hist[4], g_pv_near;
@@ -518,7 +538,9 @@ static DWORD WINAPI vsync_thread(LPVOID arg) {
     if (!old_pacing()) {
         LARGE_INTEGER t0 = next, now;
         LONG64 n = 0;
+#ifdef _WIN32
         HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+#endif
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         LONG64 dvb_last = -1;
         int dvb_rest = 0;                          /* ticks from the clock after the monitor stopped answering, before it is waited for again */
@@ -555,9 +577,13 @@ static DWORD WINAPI vsync_thread(LPVOID arg) {
             QueryPerformanceCounter(&now);
             LONGLONG left = target - now.QuadPart;
             if (left > 0) {
+#ifdef _WIN32
                 LARGE_INTEGER due;
                 due.QuadPart = -((left - g_freq.QuadPart / 2000) * 10000000 / g_freq.QuadPart);
                 if (due.QuadPart < 0) { if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100); else Sleep((DWORD)(left * 1000 / g_freq.QuadPart)); }
+#else
+                sleep_ticks(left - g_freq.QuadPart / 2000);         /* to 0.5 ms before the refresh, then the spin */
+#endif
                 for (QueryPerformanceCounter(&now); now.QuadPart < target; QueryPerformanceCounter(&now)) YieldProcessor();
             }
             LONG64 passed = (LONG64)((double)(now.QuadPart - t0.QuadPart) * rate / (double)g_freq.QuadPart);   /* >= n + 1; more when this thread was kept off the CPU */
@@ -595,8 +621,14 @@ static void vsync_test_key(void) {
             if (e && e[0]) { key = e[0]; first = 30; every = 5; sscanf(e + 1, ",%d,%d", &first, &every); if (every < 1) every = 1; }
         }
         tick++;
+#ifdef _WIN32
         if (key && down && tick - down >= 8) { keybd_event((BYTE)key, 0, KEYEVENTF_KEYUP, 0); down = 0; }
         else if (key && !down && tick >= first * 60 && (tick - first * 60) % (every * 60) == 0 && ((tick % 600 == 0 ? (void)printf("display: test key wanted, window foreground: %d%c", GetForegroundWindow() == g_hwnd, 10) : (void)0), 1) && (GetForegroundWindow() == g_hwnd || (SetForegroundWindow(g_hwnd), GetForegroundWindow() == g_hwnd))) { keybd_event((BYTE)key, 0, 0, 0); down = tick; printf("display: test key %c pressed at frame tick %d%c", key, tick, 10); }
+#else
+        /* the key is held in the window's own key state (display_key_state), so it reaches this game and nothing else */
+        if (key && down && tick - down >= 8) { display_inject_key(key, 0); down = 0; }
+        else if (key && !down && tick >= first * 60 && (tick - first * 60) % (every * 60) == 0) { display_inject_key(key, 1); down = tick; printf("display: test key %c pressed at frame tick %d%c", key, tick, 10); }
+#endif
     }
 }
 
@@ -604,7 +636,9 @@ void hitch_init(void); void hitch_pacing(int on);      /* hitch.c: STRIKERS_HITC
 void display_init(void) {
     /* Per-process awareness keeps GetClientRect on the render thread in the
      * same physical pixel space as the window and Vulkan surface. */
+#ifdef _WIN32
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
     QueryPerformanceFrequency(&g_freq);
     /* the console's waits with a time-out (nn::os::TimedWaitEvent, TimedReceiveMessageQueue, timed condition
      * variables: os_threads.c, SleepConditionVariableCS with whole milliseconds) end at the time asked for. At the
@@ -612,15 +646,25 @@ void display_init(void) {
      * 64 times per second: the movie player's two feed threads delivered one sample per tick and its pre-roll loop
      * [game 0x71036f27b4, 125 x 10 ms, holding the player's mutex] ran out every time (1.3 s, main thread blocked).
      * STRIKERS_TIMER_PERIOD=<ms> (default 1; 0 = leave the system default). */
+#ifdef _WIN32
     { const char *e = getenv("STRIKERS_TIMER_PERIOD"); int ms = e ? atoi(e) : 1; if (ms > 0) { MMRESULT r = timeBeginPeriod((UINT)ms); printf("display: system timer period %d ms requested (%s)%c", ms, r == TIMERR_NOERROR ? "ok" : "refused", 10); } }
+#endif
     hitch_init();
+#ifdef _WIN32
     CreateThread(NULL, 0, window_thread, NULL, 0, NULL);
     while (!g_ready) Sleep(1);
+#else
+    window_create();                               /* on this thread, the main thread: macOS's AppKit allows no other (display_sdl.inc) */
+#endif
     nvn_gl_start(g_hwnd);
     speed_init();
     if (!old_pacing() && !(getenv("STRIKERS_VBLANKSTAT") && !atoi(getenv("STRIKERS_VBLANKSTAT")))) {
         if (dvb_open()) CreateThread(NULL, 0, dvb_thread, NULL, 0, NULL);
+#ifdef _WIN32
         else printf("display: the window's monitor cannot be opened for its refreshes (D3DKMT): the refresh clock keeps its own 60 Hz%c", 10);
+#else
+        else printf("display: the monitor's refreshes are not followed on this system: the refresh clock keeps its own 60 Hz%c", 10);
+#endif
     }
     CreateThread(NULL, 0, vsync_thread, NULL, 0, NULL);
     { void nvn_vk_selftest_hook(void); nvn_vk_selftest_hook(); }      /* nvn_vk.c: STRIKERS_RENDERER=vk STRIKERS_VK_SELFTEST=<frames>, then exit */
@@ -659,6 +703,9 @@ static void frame_queued(void) {
     g_latch = at;
     InterlockedExchange(&g_latch_pending, iv != 0);
     clock_stat(n, now);
+#ifndef _WIN32
+    if (n == 300 && !g_pump_seen) { printf("display: WARNING: nothing runs the window's events (boot.c must wait for the game with display_wait_main on the main thread): the window does not answer%c", 10); fflush(stdout); }
+#endif
     {   /* TEST ONLY, STRIKERS_FRAMELOG=<k>: a line "frame-mark: <n>" every k presented frames, to place log events in game frames */
         static int every = -1;
         if (every < 0) { const char *e = getenv("STRIKERS_FRAMELOG"); every = e ? atoi(e) : 0; }
@@ -727,12 +774,17 @@ void display_pace(void) {
     LONGLONG left = next.QuadPart - now.QuadPart, frame_ticks = g_freq.QuadPart * (g_interval ? g_interval : 1) / 60;
     if (!g_interval) next = now;
     else if (left > 0) {
-        static HANDLE timer;
-        LARGE_INTEGER after, due;
+        LARGE_INTEGER after;
         hitch_pacing(1);
+#ifdef _WIN32
+        static HANDLE timer;
+        LARGE_INTEGER due;
         if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         due.QuadPart = -((left - g_freq.QuadPart / 2000) * 10000000 / g_freq.QuadPart);          /* relative, 100 ns units */
         if (due.QuadPart < 0) { if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100); else Sleep((DWORD)(left * 1000 / g_freq.QuadPart)); }
+#else
+        sleep_ticks(left - g_freq.QuadPart / 2000);
+#endif
         for (QueryPerformanceCounter(&after); after.QuadPart < next.QuadPart; QueryPerformanceCounter(&after)) YieldProcessor();
         hitch_pacing(0);
         nvn_pf_pace(after.QuadPart - now.QuadPart);

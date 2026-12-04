@@ -2,7 +2,7 @@
  * Strikers project code. Resume lookup contract follows
  * ssbu-recomp/runtime/nnunwind.c (de221d22f867406b4204dbd580404f603ee19b1a).
  * Generic lifted-image registration replaces the Smash-specific NRO lookup. */
-#include <windows.h>
+#include "plat.h"
 #include "eh_runtime.h"
 typedef struct { uint64_t base,size; const EhResumeEntry *table; int count; } ResumeImage;
 static ResumeImage g_images[16];

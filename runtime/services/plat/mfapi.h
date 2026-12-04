@@ -8,7 +8,25 @@
  * the Windows headers are plain functions here. */
 #ifndef PLAT_MFAPI_H
 #define PLAT_MFAPI_H
-#include "windows.h"
+#ifdef _WIN32
+#include "windows.h"                                  /* mf_ffmpeg.c: the real one, already included */
+#else
+/* macOS / Linux (the movie backend there: nnmovie_mf.c on this subset, mf_ffmpeg.c compiles plat_mf.inc). plat.h has no
+ * COM, so the few Windows types this subset names are here; GUID_DEFINED is guiddef.h's own guard, should plat_posix.h
+ * ever define GUID itself. */
+#include "plat.h"
+#include <wchar.h>
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+#ifndef GUID_DEFINED
+#define GUID_DEFINED
+typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } GUID;
+#endif
+#ifndef IsEqualGUID
+#define IsEqualGUID(a, b) (memcmp((a), (b), sizeof(GUID)) == 0)
+#endif
+typedef const GUID *REFGUID;
+#endif
 
 typedef struct IStream IStream;
 typedef struct IMFByteStream IMFByteStream;
@@ -44,6 +62,9 @@ HRESULT MFStartup(ULONG version, DWORD flags);
 #define MF_E_TRANSFORM_TYPE_NOT_SET ((HRESULT)0xC00D6D60)
 #define MF_E_TOPO_CODEC_NOT_FOUND ((HRESULT)0xC00D5212)
 #define E_POINTER ((HRESULT)0x80004003)
+#ifndef E_INVALIDARG
+#define E_INVALIDARG ((HRESULT)0x80070057)
+#endif
 #ifndef E_NOTIMPL
 #define E_NOTIMPL ((HRESULT)0x80004001)
 #endif
@@ -81,6 +102,7 @@ extern const GUID GUID_NULL, IID_IMFAttributes, IID_IMF2DBuffer;
 extern const GUID MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_FRAME_SIZE, MF_MT_FRAME_RATE, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_PD_DURATION, MF_BYTESTREAM_CONTENT_TYPE, MF_BYTESTREAM_ORIGIN_NAME;
 extern const GUID MFMediaType_Video, MFMediaType_Audio, MFVideoFormat_NV12, MFAudioFormat_PCM;
+extern const GUID MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE;           /* set on a video type when the file says */
 extern const GUID MFVideoFormat_H264, MFAudioFormat_Float, MF_MT_INTERLACE_MODE, MFT_FRIENDLY_NAME_Attribute, IID_IMFTransform,
     MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_AUDIO_DECODER;
 #define MFVideoInterlace_Progressive 2
@@ -123,6 +145,8 @@ HRESULT MFCreateMemoryBuffer(DWORD max, IMFMediaBuffer **out);
 HRESULT IMFSample_AddBuffer(IMFSample *s, IMFMediaBuffer *b);       /* one buffer per sample in this subset */
 HRESULT IMFSample_SetSampleTime(IMFSample *s, LONGLONG t);
 HRESULT IMFSample_GetSampleTime(IMFSample *s, LONGLONG *t);
+HRESULT IMFSample_SetSampleDuration(IMFSample *s, LONGLONG d);
+HRESULT IMFSample_GetSampleDuration(IMFSample *s, LONGLONG *d);
 HRESULT IMFMediaBuffer_SetCurrentLength(IMFMediaBuffer *b, DWORD len);
 
 /* ---- decoder transforms (MFT): only the H.264 video decoder, on libavcodec. MFTEnumEx also lists a Vorbis audio decoder

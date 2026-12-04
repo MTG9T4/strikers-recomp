@@ -7,13 +7,17 @@
  * A replacement of another size is scaled to the texture's size (box filter); smaller mip levels are made from it. The
  * block-compressed formats (BC1-7) would need encoding again and are left as the game has them. Colours are as the dump
  * shows them (sRGB stays sRGB). The PNGs are read with Windows' WIC. */
-#include <windows.h>
+#include "plat.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #define COBJMACROS
 #include <wincodec.h>
+#else
+#include <png.h>
+#endif
 #include "tex_decode.h"
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
@@ -30,9 +34,14 @@ static void texrepl_init(void) {
     const char *e = getenv("STRIKERS_TEXTURES");
     if (e && e[0]) snprintf(g_dir, sizeof g_dir, "%s", e);
     else {
+#ifdef _WIN32
         char exe[MAX_PATH]; GetModuleFileNameA(NULL, exe, MAX_PATH);
         char *s = strrchr(exe, '\\'); if (s) *s = 0;
         snprintf(g_dir, sizeof g_dir, "%s\\textures", exe);
+#else
+        const char *user = getenv("STRIKERS_USERDATA");
+        snprintf(g_dir, sizeof g_dir, "%s/textures", user && *user ? user : ".");
+#endif
     }
     snprintf(g_dump_dir, sizeof g_dump_dir, "%s\\dump", g_dir);
     DWORD a = GetFileAttributesA(g_dump_dir);
@@ -74,7 +83,8 @@ uint64_t texrepl_key(const void *data, size_t n, int nf, int w, int h) {
     return x;
 }
 
-static int wic_load(const char *path, uint8_t **out, int *w, int *h) {
+#ifdef _WIN32
+static int load_png(const char *path, uint8_t **out, int *w, int *h) {
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IWICImagingFactory *f = NULL; IWICBitmapDecoder *d = NULL; IWICBitmapFrameDecode *fr = NULL; IWICFormatConverter *cv = NULL;
     wchar_t wp[MAX_PATH]; MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, MAX_PATH);
@@ -92,6 +102,24 @@ static int wic_load(const char *path, uint8_t **out, int *w, int *h) {
     if (SUCCEEDED(co)) CoUninitialize();
     return ok;
 }
+#else
+static int load_png(const char *path, uint8_t **out, int *w, int *h) {
+    char native[MAX_PATH];
+    snprintf(native, sizeof native, "%s", path);
+    plat_path(native);
+    png_image image = {.version = PNG_IMAGE_VERSION};
+    if (!png_image_begin_read_from_file(&image, native)) return 0;
+    image.format = PNG_FORMAT_RGBA;
+    uint8_t *pixels = NULL;
+    if (image.width && image.height && image.width <= 16384 && image.height <= 16384)
+        pixels = malloc(PNG_IMAGE_SIZE(image));
+    int ok = pixels && png_image_finish_read(&image, NULL, pixels, 0, NULL);
+    if (ok) { *out = pixels; *w = (int)image.width; *h = (int)image.height; }
+    else free(pixels);
+    png_image_free(&image);
+    return ok;
+}
+#endif
 /* box filter from sw x sh to dw x dh (8-bit RGBA) */
 static void scale_box(const uint8_t *s, int sw, int sh, uint8_t *d, int dw, int dh) {
     for (int y = 0; y < dh; y++) {
@@ -129,6 +157,7 @@ static int pictures(void) {                             /* 0 the game's own, 1 X
     printf("texrepl: button pictures: %s%s\n", nm[g_pic], g_pic == 1 ? (g_pic_labels ? " (Labels: the letters as printed)" : " (Positional: A and B, X and Y trade letters)") : "");
     return g_pic;
 }
+#ifdef _WIN32
 static void gdi_shape(HDC dc, int what, const wchar_t *text, int round, int ink) {
     /* 256 x 256: the badge 216 across, centred a little up and left; the shadow is the same shape moved down and right */
     /* ink: 0 the badge's fill, 1 its border and symbol, 2 the symbol alone */
@@ -262,9 +291,24 @@ uint8_t *texrepl_patch(uint64_t key, int w, int h, const uint8_t *rgba) {
     InterlockedIncrement(&g_replaced);
     return out;
 }
+#else
+static uint8_t *button_picture(uint64_t key, int w, int h) {
+    (void)key; (void)w; (void)h;
+    return NULL;
+}
+uint8_t *texrepl_patch(uint64_t key, int w, int h, const uint8_t *rgba) {
+    (void)key; (void)w; (void)h; (void)rgba;
+    return NULL;
+}
+#endif
 int texrepl_wants(void) {                           /* nvn_gl.c: hash textures for the button pictures too */
     const GfxOptions *o = gfx_options();
+#ifdef _WIN32
     return o->button_pictures != 1;
+#else
+    (void)o;
+    return 0;
+#endif
 }
 
 /* The replacement for key at w x h (8-bit RGBA, malloc'd), or NULL. */
@@ -273,7 +317,7 @@ uint8_t *texrepl_find(uint64_t key, int w, int h) {
     if (texrepl_on() <= 0 || !g_nrepl) return NULL;
     for (int i = 0; i < g_nrepl; i++) if (g_repl[i].key == key) {
         uint8_t *img; int iw, ih;
-        if (!wic_load(g_repl[i].path, &img, &iw, &ih)) { static int n; if (n++ < 10) printf("texrepl: %s could not be read\n", g_repl[i].path); return NULL; }
+        if (!load_png(g_repl[i].path, &img, &iw, &ih)) { static int n; if (n++ < 10) printf("texrepl: %s could not be read\n", g_repl[i].path); return NULL; }
         if (iw == w && ih == h) { InterlockedIncrement(&g_replaced); return img; }
         uint8_t *o = malloc((size_t)w * h * 4);
         if (o) scale_box(img, iw, ih, o, w, h);
@@ -298,6 +342,9 @@ void texrepl_dump(uint64_t key, const uint8_t *rgba, int w, int h, int bgra) {
     uint8_t *tmp = NULL;
     if (bgra == 3) { tmp = malloc((size_t)w * h * 4); if (!tmp) return; for (size_t i = 0; i < (size_t)w * h; i++) { tmp[4 * i] = tmp[4 * i + 1] = tmp[4 * i + 2] = rgba[i]; tmp[4 * i + 3] = 255; } rgba = tmp; }
     else if (bgra) { tmp = malloc((size_t)w * h * 4); if (!tmp) return; for (size_t i = 0; i < (size_t)w * h; i++) { tmp[4 * i] = rgba[4 * i + 2]; tmp[4 * i + 1] = rgba[4 * i + 1]; tmp[4 * i + 2] = rgba[4 * i]; tmp[4 * i + 3] = rgba[4 * i + 3]; } rgba = tmp; }
+#ifndef _WIN32
+    plat_path(path);
+#endif
     if (tex_write_png(path, rgba, w, h) == 0) InterlockedIncrement(&g_dumps);
     free(tmp);
 }

@@ -1,11 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Host settings, rendered at swapchain resolution after the game's final blit.
  * ImGui/backends remain the unmodified pinned dependency in deps/imgui. */
+#ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #define VK_NO_PROTOTYPES
 #define IMGUI_IMPL_VULKAN_NO_PROTOTYPES
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include "gfx_posix.h"
+#include <SDL3/SDL.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -15,7 +22,9 @@
 #include "../services/relay_transport.h"
 #include "../fs/save_import.h"
 #include "imgui.h"
+#ifdef _WIN32
 #include "backends/imgui_impl_win32.cpp"
+#endif
 #include "backends/imgui_impl_vulkan.cpp"
 #pragma comment(lib,"gdi32.lib")
 #pragma comment(lib,"dwmapi.lib")
@@ -49,8 +58,12 @@ static bool perf_on(void) { GfxOptions o;pc_settings_get(&o);return ((o.overlay!
 struct PerfView { double fps,game,render,gpu; char limit[96]; ImU32 colour; bool ready; };
 static PerfView perf;
 static unsigned long long thread_ns(void *h) {
+#ifdef _WIN32
     FILETIME c,e,k,u;if(!h||!GetThreadTimes((HANDLE)h,&c,&e,&k,&u))return 0;
     return ((((unsigned long long)k.dwHighDateTime<<32)|k.dwLowDateTime)+(((unsigned long long)u.dwHighDateTime<<32)|u.dwLowDateTime))*100ull;
+#else
+    return h ? plat_thread_cpu_ns(h) : 0;
+#endif
 }
 static void perf_update(void) {
     static LARGE_INTEGER last;static int frames;static double gpu0;static unsigned long long game0,render0;
@@ -75,7 +88,18 @@ static void perf_update(void) {
 
 static SRWLOCK ui_lock=SRWLOCK_INIT;
 static SRWLOCK event_lock=SRWLOCK_INIT;
+#ifdef _WIN32
 struct UiEvent { void *hwnd; unsigned msg; unsigned long long w; long long l; int mods; };
+#else
+struct UiEvent {
+    Uint32 type;
+    SDL_Scancode key;
+    SDL_Keymod mods;
+    float x, y;
+    Uint8 button;
+    char text[64];
+};
+#endif
 static UiEvent events[512];
 static unsigned event_count;
 static bool ui_ready, renderer_ready;
@@ -118,10 +142,15 @@ static void ui_item(const char *id) {
 static void key_name(int vk,char *out,size_t n) {
     if(!vk) {snprintf(out,n,"Unbound");return;}
     if(vk==VK_LBUTTON||vk==VK_RBUTTON) {snprintf(out,n,"Mouse %d",vk==VK_LBUTTON?1:2);return;}
+#ifdef _WIN32
     UINT scan=MapVirtualKeyA(vk,MAPVK_VK_TO_VSC);
     if(vk>=VK_PRIOR && vk<=VK_DOWN || vk==VK_INSERT || vk==VK_DELETE)scan|=0x100;
     if(!GetKeyNameTextA((LONG)(scan<<16),out,(int)n))snprintf(out,n,"VK %02X",vk);
+#else
+    if(!display_vk_name(vk,out,(int)n))snprintf(out,n,"VK %02X",vk);
+#endif
 }
+#ifdef _WIN32
 extern "C" int pc_ui_message(void *hwnd,unsigned msg,unsigned long long w,long long l) {
     group_notify(notify_group_invite);
     /* Window callbacks (SetCapture/ReleaseCapture in particular) can re-enter
@@ -150,10 +179,145 @@ extern "C" int pc_ui_message(void *hwnd,unsigned msg,unsigned long long w,long l
     }
     return pc_settings_open() && (msg>=WM_KEYFIRST && msg<=WM_KEYLAST || msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST);
 }
+#else
+static ImGuiKey overlay_key(SDL_Scancode code) {
+    if (code >= SDL_SCANCODE_A && code <= SDL_SCANCODE_Z)
+        return (ImGuiKey)(ImGuiKey_A + code - SDL_SCANCODE_A);
+    if (code >= SDL_SCANCODE_1 && code <= SDL_SCANCODE_9)
+        return (ImGuiKey)(ImGuiKey_1 + code - SDL_SCANCODE_1);
+    switch (code) {
+    case SDL_SCANCODE_0: return ImGuiKey_0;
+    case SDL_SCANCODE_TAB: return ImGuiKey_Tab;
+    case SDL_SCANCODE_LEFT: return ImGuiKey_LeftArrow;
+    case SDL_SCANCODE_RIGHT: return ImGuiKey_RightArrow;
+    case SDL_SCANCODE_UP: return ImGuiKey_UpArrow;
+    case SDL_SCANCODE_DOWN: return ImGuiKey_DownArrow;
+    case SDL_SCANCODE_HOME: return ImGuiKey_Home;
+    case SDL_SCANCODE_END: return ImGuiKey_End;
+    case SDL_SCANCODE_PAGEUP: return ImGuiKey_PageUp;
+    case SDL_SCANCODE_PAGEDOWN: return ImGuiKey_PageDown;
+    case SDL_SCANCODE_INSERT: return ImGuiKey_Insert;
+    case SDL_SCANCODE_DELETE: return ImGuiKey_Delete;
+    case SDL_SCANCODE_BACKSPACE: return ImGuiKey_Backspace;
+    case SDL_SCANCODE_SPACE: return ImGuiKey_Space;
+    case SDL_SCANCODE_RETURN: return ImGuiKey_Enter;
+    case SDL_SCANCODE_KP_ENTER: return ImGuiKey_KeypadEnter;
+    case SDL_SCANCODE_ESCAPE: return ImGuiKey_Escape;
+    default: return ImGuiKey_None;
+    }
+}
+extern "C" int display_vk_of_scancode(int sc);
+extern "C" int pc_ui_sdl_event(const void *event) {
+    const SDL_Event &sdl = *static_cast<const SDL_Event *>(event);
+    UiEvent event_copy = {};
+    event_copy.type = sdl.type;
+    bool open = pc_settings_open() != 0;
+    switch (sdl.type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+        event_copy.key = sdl.key.scancode;
+        event_copy.mods = sdl.key.mod;
+        if (open && sdl.key.down && !sdl.key.repeat && capture_action >= 0 && !capture_wait) {
+            int vk = display_vk_of_scancode(sdl.key.scancode);
+            if (vk && vk != VK_MENU) InterlockedExchange(&captured_key, vk);
+        }
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (!open) return 0;
+        event_copy.x = sdl.motion.x; event_copy.y = sdl.motion.y;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+        event_copy.button = sdl.button.button;
+        if (open && sdl.button.down && capture_action >= 0 && !capture_wait) {
+            if (event_copy.button == SDL_BUTTON_LEFT) InterlockedExchange(&captured_key, VK_LBUTTON);
+            if (event_copy.button == SDL_BUTTON_RIGHT) InterlockedExchange(&captured_key, VK_RBUTTON);
+        }
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (!open) return 0;
+        event_copy.x = sdl.wheel.x; event_copy.y = sdl.wheel.y;
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (!open) return 0;
+        snprintf(event_copy.text, sizeof event_copy.text, "%s", sdl.text.text);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: case SDL_EVENT_WINDOW_FOCUS_LOST:
+        break;
+    default:
+        return 0;
+    }
+    AcquireSRWLockExclusive(&event_lock);
+    if (event_count < 512) events[event_count++] = event_copy;
+    ReleaseSRWLockExclusive(&event_lock);
+    return open;
+}
+static void overlay_event(ImGuiIO &io, const UiEvent &e) {
+    switch (e.type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
+        io.AddKeyEvent(ImGuiMod_Ctrl, (e.mods & SDL_KMOD_CTRL) != 0);
+        io.AddKeyEvent(ImGuiMod_Shift, (e.mods & SDL_KMOD_SHIFT) != 0);
+        io.AddKeyEvent(ImGuiMod_Alt, (e.mods & SDL_KMOD_ALT) != 0);
+        io.AddKeyEvent(ImGuiMod_Super, (e.mods & SDL_KMOD_GUI) != 0);
+        ImGuiKey key = overlay_key(e.key);
+        if (key != ImGuiKey_None) io.AddKeyEvent(key, e.type == SDL_EVENT_KEY_DOWN);
+        break;
+    }
+    case SDL_EVENT_MOUSE_MOTION: {
+        float x, y;
+        display_pixel_scale(&x, &y);
+        io.AddMousePosEvent(e.x * x, e.y * y);
+        break;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: {
+        int button = e.button == SDL_BUTTON_LEFT ? 0 : e.button == SDL_BUTTON_RIGHT ? 1 : e.button == SDL_BUTTON_MIDDLE ? 2 : -1;
+        if (button >= 0) io.AddMouseButtonEvent(button, e.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        break;
+    }
+    case SDL_EVENT_MOUSE_WHEEL: io.AddMouseWheelEvent(e.x, e.y); break;
+    case SDL_EVENT_TEXT_INPUT: io.AddInputCharactersUTF8(e.text); break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: case SDL_EVENT_WINDOW_FOCUS_LOST:
+        io.AddFocusEvent(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+        break;
+    }
+}
+#endif
+static float window_scale() {
+#ifdef _WIN32
+    return fmaxf(1.0f, ImGui_ImplWin32_GetDpiScaleForHwnd((HWND)display_hwnd()));
+#else
+    return fmaxf(1.0f, display_scale());
+#endif
+}
+static char *path_sep(char *path) {
+#ifdef _WIN32
+    return strrchr(path, '\\');
+#else
+    return strrchr(path, '/');
+#endif
+}
+static void open_folder(const char *path) {
+#ifdef _WIN32
+    ShellExecuteA(nullptr,"open",path,nullptr,nullptr,SW_SHOWNORMAL);
+#else
+    gfx_open_folder(path);
+#endif
+}
+static bool window_has_frame() {
+#ifdef _WIN32
+    return (GetWindowLongA((HWND)display_hwnd(),GWL_STYLE)&WS_CAPTION) != 0;
+#else
+    return display_has_frame() != 0;
+#endif
+}
 extern "C" void pc_ui_shutdown(void) {
     AcquireSRWLockExclusive(&ui_lock);
     if(renderer_ready)ImGui_ImplVulkan_Shutdown();renderer_ready=false;
-    if(ui_ready) {ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();}ui_ready=false;
+    if(ui_ready) {
+#ifdef _WIN32
+        ImGui_ImplWin32_Shutdown();
+#endif
+        ImGui::DestroyContext();
+    }
+    ui_ready=false;
     ReleaseSRWLockExclusive(&ui_lock);
 }
 extern "C" int pc_ui_needed(void) {
@@ -187,6 +351,7 @@ static void merge_name_glyphs(ImGuiIO &io, const char *windir, const char *file,
 }
 static void load_fonts(ImGuiIO &io, float height) {
     font_scale=height>0?height/1080.0f:1;if(font_scale<0.6f)font_scale=0.6f;
+#ifdef _WIN32
     char windir[MAX_PATH]="C:\\Windows";GetWindowsDirectoryA(windir,MAX_PATH);
     char bold[MAX_PATH],semi[MAX_PATH];
     snprintf(bold,sizeof bold,"%s\\Fonts\\segoeuib.ttf",windir);snprintf(semi,sizeof semi,"%s\\Fonts\\seguisb.ttf",windir);
@@ -202,12 +367,17 @@ static void load_fonts(ImGuiIO &io, float height) {
         merge_name_glyphs(io,windir,"msyh.ttc",19*font_scale,0x3000,0x9FFF,han);      /* Microsoft YaHei: the Han characters */
         merge_name_glyphs(io,windir,"malgun.ttf",19*font_scale,0xAC00,0xD7AF,hangul); /* Malgun Gothic: Hangul */
     }
+#else
+    ImFontConfig font;
+    font.SizePixels = 13 * ui_dpi;
+    io.Fonts->AddFontDefault(&font);
+#endif
 }
 static const char *release_version(void) {
     static char v[32];static int done;
     if(done)return v;done=1;snprintf(v,sizeof v,"PC");
     char path[MAX_PATH];DWORD n=GetModuleFileNameA(nullptr,path,MAX_PATH);if(!n||n>=MAX_PATH)return v;
-    char *slash=strrchr(path,'\\');if(!slash)return v;snprintf(slash+1,MAX_PATH-(slash+1-path),"release-manifest.json");
+    char *slash=path_sep(path);if(!slash)return v;snprintf(slash+1,MAX_PATH-(slash+1-path),"release-manifest.json");
     FILE *f=fopen(path,"rb");if(!f)return v;
     static char buf[1<<20];size_t got=fread(buf,1,sizeof buf-1,f);fclose(f);buf[got]=0;      /* "version" comes after the file list */
     const char *k=strstr(buf,"\"version\"");if(!k)return v;k=strchr(k+9,'"');if(!k)return v;
@@ -222,7 +392,7 @@ static bool update_offer(char *version, size_t n, int *minutes) {
     double now=ImGui::GetTime();
     if(now>=next) {
         next=now+2;have=false;
-        char path[MAX_PATH];DWORD len=GetModuleFileNameA(nullptr,path,MAX_PATH);char *slash=len&&len<MAX_PATH?strrchr(path,'\\'):nullptr;
+        char path[MAX_PATH];DWORD len=GetModuleFileNameA(nullptr,path,MAX_PATH);char *slash=len&&len<MAX_PATH?path_sep(path):nullptr;
         if(slash) {
             snprintf(slash+1,MAX_PATH-(slash+1-path),"installer\\update\\available.json");
             FILE *f=fopen(path,"rb");
@@ -236,7 +406,7 @@ static bool update_offer(char *version, size_t n, int *minutes) {
     return have;
 }
 static void request_update(void) {
-    char path[MAX_PATH];DWORD len=GetModuleFileNameA(nullptr,path,MAX_PATH);char *slash=len&&len<MAX_PATH?strrchr(path,'\\'):nullptr;
+    char path[MAX_PATH];DWORD len=GetModuleFileNameA(nullptr,path,MAX_PATH);char *slash=len&&len<MAX_PATH?path_sep(path):nullptr;
     if(!slash)return;
     snprintf(slash+1,MAX_PATH-(slash+1-path),"installer\\update\\requested");
     FILE *f=fopen(path,"wb");if(f) {fputs("update\n",f);fclose(f);}
@@ -375,7 +545,7 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
         host_loader=loader;ui_instance=(VkInstance)instance;ui_device=(VkDevice)device;
         ImGui::CreateContext();ImGuiIO &io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
         io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_NavEnableGamepad;
-        ui_dpi=ImGui_ImplWin32_GetDpiScaleForHwnd((HWND)display_hwnd());if(ui_dpi<1)ui_dpi=1;
+        ui_dpi=window_scale();
         RECT client={0,0,0,0};GetClientRect((HWND)display_hwnd(),&client);load_fonts(io,(float)(client.bottom>0?client.bottom:height));
         ImGui::StyleColorsDark();
         {   /* the menus' colours: navy, with the start screen's blue as the accent */
@@ -392,7 +562,10 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
             c[ImGuiCol_Separator]=RGB_(244,117,0,0.6f);c[ImGuiCol_TextSelectedBg]=RGB_(244,117,0,0.45f);c[ImGuiCol_NavCursor]=RGB_(249,197,0,1);
             #undef RGB_
         }
-        ImGui::GetStyle().ScaleAllSizes(font_body?font_scale:ui_dpi);ImGui_ImplWin32_Init(display_hwnd());
+        ImGui::GetStyle().ScaleAllSizes(font_body?font_scale:ui_dpi);
+#ifdef _WIN32
+        ImGui_ImplWin32_Init(display_hwnd());
+#endif
         ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3,load_vk);
         QueryPerformanceFrequency(&ui_freq);ui_ready=true;
         GfxOptions o;pc_settings_get(&o);if(!getenv("STRIKERS_VOLUME"))nnaudio_set_volume(o.volume);
@@ -411,13 +584,20 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
         /* the atlas is built and keeps its pixels for a later re-init: the font files (CJK ones are 13-20 MB) can go */
         static bool fonts_freed;if(!fonts_freed){ImGui::GetIO().Fonts->ClearInputData();fonts_freed=true;}
     }
-    ImGui_ImplVulkan_NewFrame();ImGui_ImplWin32_NewFrame();
+    ImGui_ImplVulkan_NewFrame();
+#ifdef _WIN32
+    ImGui_ImplWin32_NewFrame();
+#endif
     ImGuiIO &io=ImGui::GetIO();LARGE_INTEGER now;QueryPerformanceCounter(&now);
     UiEvent pending[512];unsigned count;
     AcquireSRWLockExclusive(&event_lock);count=event_count;memcpy(pending,events,count*sizeof(UiEvent));event_count=0;ReleaseSRWLockExclusive(&event_lock);
     for(unsigned n=0;n<count;n++) {
+#ifdef _WIN32
         UiEvent &e=pending[n];ImGui_ImplWin32_WndProcHandler((HWND)e.hwnd,e.msg,(WPARAM)e.w,(LPARAM)e.l);
         io.AddKeyEvent(ImGuiMod_Ctrl,(e.mods&1)!=0);io.AddKeyEvent(ImGuiMod_Shift,(e.mods&2)!=0);io.AddKeyEvent(ImGuiMod_Alt,(e.mods&4)!=0);
+#else
+        overlay_event(io,pending[n]);
+#endif
     }
     io.DeltaTime=ui_last.QuadPart?(float)((double)(now.QuadPart-ui_last.QuadPart)/ui_freq.QuadPart):1.0f/60;ui_last=now;
     io.DisplaySize=ImVec2((float)width,(float)height);
@@ -453,7 +633,7 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
         saved=false;capture_action=-1;
     }
     if(mode==PC_SETTINGS) {
-        float dpi=ImGui_ImplWin32_GetDpiScaleForHwnd((HWND)display_hwnd());if(dpi<1)dpi=1;
+        float dpi=window_scale();
         if(font_body)dpi=font_scale>dpi?font_scale:dpi;      /* sized for the window, as the menus are: 4K is twice 1080p */
         else io.FontGlobalScale=dpi/ui_dpi;
         if(font_body)ImGui::PushFont(font_body);
@@ -625,7 +805,7 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
                 ImGui::SeparatorText("Mods in this game's folder");
                 if(!count)ImGui::TextUnformatted("No mods yet.");
                 for(int i=0;i<count;i++){bool v=on[i]!=0;if(ImGui::Checkbox(names[i],&v)){on[i]=v;mods_set(names[i],v);}}
-                if(ImGui::Button("Open the mods folder")){char dir[MAX_PATH];mods_folder(dir,sizeof dir);CreateDirectoryA(dir,nullptr);ShellExecuteA(nullptr,"open",dir,nullptr,nullptr,SW_SHOWNORMAL);}
+                if(ImGui::Button("Open the mods folder")){char dir[MAX_PATH];mods_folder(dir,sizeof dir);CreateDirectoryA(dir,nullptr);open_folder(dir);}
                 ImGui::SameLine();if(ImGui::Button("Look again##mods"))count=mods_all(names,on,64);
                 ImGui::EndTabItem();
             }
@@ -638,7 +818,7 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
                 ImGui::BeginChild("cheatlist",ImVec2(0,fminf(260*dpi,height*0.3f)),ImGuiChildFlags_Borders);
                 for(int i=0;i<count;i++){ImGui::PushID(i);bool v=on[i]!=0;if(ImGui::Checkbox(names[i],&v))cheats_set(i,v);ImGui::PopID();}
                 ImGui::EndChild();
-                if(ImGui::Button("Open the cheats folder")){char dir[MAX_PATH];DWORD n=GetModuleFileNameA(nullptr,dir,MAX_PATH);char *s=n&&n<MAX_PATH?strrchr(dir,'\\'):nullptr;if(s){strcpy(s,"\\cheats");CreateDirectoryA(dir,nullptr);ShellExecuteA(nullptr,"open",dir,nullptr,nullptr,SW_SHOWNORMAL);}}
+                if(ImGui::Button("Open the cheats folder")){char dir[MAX_PATH];DWORD n=GetModuleFileNameA(nullptr,dir,MAX_PATH);char *s=n&&n<MAX_PATH?path_sep(dir):nullptr;if(s){strcpy(s,"\\cheats");CreateDirectoryA(dir,nullptr);open_folder(dir);}}
                 ImGui::EndTabItem();
             }
             bool display_tab=ImGui::BeginTabItem("Display");ui_item("tab Display");
@@ -684,6 +864,9 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
                 bool readout=edit.overlay!=0;if(ImGui::Checkbox("Performance readout (F10 shows or hides it in game)",&readout)){edit.overlay=readout;InterlockedExchange(&perf_flip,0);}
                 const float scales[]={0.5f,0.75f,1,1.5f,2,0};int si=2;for(int i=0;i<6;i++)if(edit.scale==scales[i])si=i;
                 if(ImGui::Combo("Internal resolution (restart)",&si,"0.5x (960 x 540)\0 0.75x (1440 x 810)\0 1x (1920 x 1080)\0 1.5x (2880 x 1620)\0 2x (3840 x 2160)\0Match window at startup\0"))edit.scale=scales[si];
+                ImGui::Combo("Shader compilation (restart)", &edit.shader_skip,
+                             "Wait for shaders\0Skip draws until shaders are ready\0");
+                ImGui::SetItemTooltip("Skipping can reduce compilation pauses. Parts of the scene can briefly disappear.");
                 bool smaa=edit.antialias==1;if(ImGui::Checkbox("SMAA anti-aliasing (smooths jagged edges of the picture)",&smaa))edit.antialias=smaa?1:0;ui_item("check SMAA");
                 {   bool hdr=edit.hdr!=0;int avail=vk_hdr_available();
                     if(ImGui::Checkbox("HDR",&hdr))edit.hdr=hdr;ui_item("check HDR");
@@ -735,8 +918,13 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
         bool save_pressed=ImGui::Button("Save settings");ui_item("save settings");
         if(save_pressed) {
             GfxOptions geometry;pc_settings_get(&geometry);
-            RECT rc,wr;if(GetClientRect((HWND)display_hwnd(),&rc) && GetWindowRect((HWND)display_hwnd(),&wr) && (GetWindowLongA((HWND)display_hwnd(),GWL_STYLE)&WS_CAPTION)) {
-                edit.width=rc.right;edit.height=rc.bottom;edit.pos_x=wr.left;edit.pos_y=wr.top;edit.position_valid=1;
+            RECT rc,wr;if(GetClientRect((HWND)display_hwnd(),&rc) && GetWindowRect((HWND)display_hwnd(),&wr) && window_has_frame()) {
+#ifdef _WIN32
+                edit.width=rc.right;edit.height=rc.bottom;
+#else
+                edit.width=wr.right-wr.left;edit.height=wr.bottom-wr.top;
+#endif
+                edit.pos_x=wr.left;edit.pos_y=wr.top;edit.position_valid=1;
             }
             saved=gfx_options_save(&edit)!=0;pc_settings_apply(&edit);
             printf("pc-settings: save %s: %s\n",saved?"OK":"FAILED",edit.path);

@@ -25,7 +25,11 @@ typedef struct {
     const int *sym_count;
 } GameTables;
 
+#ifdef _WIN32
 __declspec(dllimport) void game_bind(const GameHost *h, GameTables *t);
+#else
+void game_bind(const GameHost *h, GameTables *t);     /* libstrikers_game.dylib / .so, linked by tools/posix/build.py */
+#endif
 
 #undef fn_table
 #undef fn_table_count

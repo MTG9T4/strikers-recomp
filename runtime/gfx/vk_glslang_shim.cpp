@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
-#include <windows.h>
+#include "plat.h"
 #else
 #include <pthread.h>                                     /* Linux build: strikers_glslang.so against the system's glslang */
 #define __declspec(x) __attribute__((visibility("default")))

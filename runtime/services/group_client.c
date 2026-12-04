@@ -1,10 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Native overlay group service. Independent of Nintendo account/NEX services.
- * Windows certificate validation; fixed configured origin; no guest URL access. */
-#include <windows.h>
+ * Windows certificate validation; fixed configured origin; no guest URL access.
+ * macOS and Linux: libcurl (the system's: -lcurl) with the system's trust store and the same limits (TLS 1.2 or later,
+ * no redirects, no proxy, no credentials beyond our bearer token); the credential file is written owner-only (0600) in
+ * place of DPAPI, which POSIX has no counterpart of. Only reached where ZeroTier is (zt_available). */
+#include "plat.h"
+#ifdef _WIN32
 #include <winhttp.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#else
+#include "svc_posix.h"
+#include <curl/curl.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <wchar.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,9 +24,11 @@
 #include "group_json.h"
 #include "zt_transport.h"
 #include "../gfx/gfx_options.h"
+#ifdef _WIN32
 #pragma comment(lib,"winhttp.lib")
 #pragma comment(lib,"crypt32.lib")
 #pragma comment(lib,"bcrypt.lib")
+#endif
 static SRWLOCK lock=SRWLOCK_INIT;
 static GroupStatus view;
 static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
@@ -25,7 +38,11 @@ static int action;
 static char join_code[16],join_name[129],target[40];
 static void (*notify_ui)(void);
 static char origin[256],profile[MAX_PATH],token[65],network[17],account_node[11];
+#ifdef _WIN32
 static wchar_t hostname[256];static INTERNET_PORT port;static int secure;
+#else
+static char hostname[256];static unsigned port;static int secure;
+#endif
 static uint64_t cached_peers[128];
 static unsigned cached_count;
 static int cache_dirty;
@@ -35,6 +52,77 @@ typedef struct {char magic[8],origin[256],token[65],network[17],node[11],name[12
 #define GROUP_POLL_MS 15000
 static void message(const char *s){AcquireSRWLockExclusive(&lock);snprintf(view.message,sizeof view.message,"%s",s);ReleaseSRWLockExclusive(&lock);}
 static int hexdigits(const char *s,unsigned n){return strlen(s)==n&&strspn(s,"0123456789abcdef")==n;}
+#ifndef _WIN32
+/* WinHttpCrackUrl's checks, by hand: scheme://host[:port][/], no user, password, path, query or fragment */
+static int endpoint(void){
+    const char *p=origin;
+    if(!strncasecmp(p,"https://",8)){secure=1;port=443;p+=8;}
+    else if(!strncasecmp(p,"http://",7)){secure=0;port=80;p+=7;}
+    else return 0;
+    size_t n=strcspn(p,":/?#@");if(!n||n>=sizeof hostname||p[n]=='@'||p[n]=='?'||p[n]=='#')return 0;
+    memcpy(hostname,p,n);hostname[n]=0;p+=n;
+    for(const char *h=hostname;*h;h++)if(!(isalnum((unsigned char)*h)||*h=='-'||*h=='.'))return 0;
+    if(*p==':'){char *end;unsigned long v=strtoul(p+1,&end,10);if(end==p+1||!v||v>65535)return 0;port=(unsigned)v;p=end;}
+    if(*p=='/')p++;
+    if(*p)return 0;
+#ifdef STRIKERS_GROUP_LOCAL_TEST
+    if(!secure&&strcmp(hostname,"127.0.0.1"))return 0;
+#else
+    if(!secure)return 0;
+#endif
+    return 1;
+}
+typedef struct {char *out;unsigned cap,used;int overflow;} GroupBody;
+static size_t group_body(char *data,size_t size,size_t count,void *arg){
+    GroupBody *b=arg;size_t n=size*count;
+    if(b->used+n+1>b->cap){b->overflow=1;return 0;}   /* the whole answer or nothing, as the WinHTTP loop */
+    memcpy(b->out+b->used,data,n);b->used+=(unsigned)n;return n;
+}
+/* Strict bounds, redirect refusal and no proxy/default credentials. libcurl's peer and hostname verification (the
+ * system trust store) are never disabled. Revocation is left to the TLS backend's default. */
+static int request(const wchar_t *method,const wchar_t *path,const char *body,char *out,unsigned cap){
+    if(cap<1)return 0;out[0]=0;
+    char m[16],pth[64],url[400],auth[128];unsigned i;
+    for(i=0;method[i]&&i<sizeof m-1;i++)m[i]=(char)method[i];m[i]=0;
+    for(i=0;path[i]&&i<sizeof pth-1;i++)pth[i]=(char)path[i];pth[i]=0;
+    snprintf(url,sizeof url,"%s://%s:%u%s",secure?"https":"http",hostname,port,pth);
+    snprintf(auth,sizeof auth,"Authorization: Bearer %s",token);
+    int result=0;GroupBody got={out,cap,0,0};long status=0;
+    CURL *h=curl_easy_init();struct curl_slist *headers=NULL,*more;
+    if(!h)goto done;
+    if(!(more=curl_slist_append(headers,"Content-Type: application/json")))goto done;headers=more;
+    if(!(more=curl_slist_append(headers,auth)))goto done;headers=more;
+    curl_easy_setopt(h,CURLOPT_URL,url);
+    curl_easy_setopt(h,CURLOPT_CUSTOMREQUEST,m);
+#if LIBCURL_VERSION_NUM>=0x075500
+    curl_easy_setopt(h,CURLOPT_PROTOCOLS_STR,secure?"https":"http");
+#else
+    curl_easy_setopt(h,CURLOPT_PROTOCOLS,(long)(secure?CURLPROTO_HTTPS:CURLPROTO_HTTP));
+#endif
+    curl_easy_setopt(h,CURLOPT_FOLLOWLOCATION,0L);
+    curl_easy_setopt(h,CURLOPT_PROXY,"");curl_easy_setopt(h,CURLOPT_NOPROXY,"*");
+    curl_easy_setopt(h,CURLOPT_NETRC,(long)CURL_NETRC_IGNORED);
+    curl_easy_setopt(h,CURLOPT_SSLVERSION,(long)CURL_SSLVERSION_TLSv1_2);
+    curl_easy_setopt(h,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(h,CURLOPT_SSL_VERIFYHOST,2L);
+    curl_easy_setopt(h,CURLOPT_NOSIGNAL,1L);
+    curl_easy_setopt(h,CURLOPT_CONNECTTIMEOUT_MS,6000L);   /* WinHTTP: 3 s to resolve, 3 s to connect */
+    curl_easy_setopt(h,CURLOPT_TIMEOUT_MS,11000L);          /* then 3 s to send, 3 s to answer and the 5 s read deadline */
+    curl_easy_setopt(h,CURLOPT_USERAGENT,"StrikersGroup/1");
+    curl_easy_setopt(h,CURLOPT_HTTPHEADER,headers);
+    curl_easy_setopt(h,CURLOPT_POSTFIELDS,body?body:"");
+    curl_easy_setopt(h,CURLOPT_POSTFIELDSIZE,(long)(body?strlen(body):0));
+    curl_easy_setopt(h,CURLOPT_WRITEFUNCTION,group_body);
+    curl_easy_setopt(h,CURLOPT_WRITEDATA,&got);
+    if(curl_easy_perform(h)!=CURLE_OK||got.overflow)goto done;
+    if(curl_easy_getinfo(h,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK)goto done;
+    out[got.used]=0;result=(int)status;
+done:
+    SecureZeroMemory(auth,sizeof auth); /* audit 08: a crash report holds the thread stacks */
+    for(more=headers;more;more=more->next)if(more->data)SecureZeroMemory(more->data,strlen(more->data));
+    if(!result)out[0]=0;
+    curl_slist_free_all(headers);if(h)curl_easy_cleanup(h);return result;
+}
+#else
 static int endpoint(void){
     wchar_t url[512];if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,origin,-1,url,512))return 0;
     URL_COMPONENTS c={0};c.dwStructSize=sizeof c;c.lpszHostName=hostname;c.dwHostNameLength=256;
@@ -74,9 +162,19 @@ done:
     if(!result)out[0]=0;
     if(r)WinHttpCloseHandle(r);if(connection)WinHttpCloseHandle(connection);if(session)WinHttpCloseHandle(session);return result;
 }
+#endif
 static int save_credential(const char *name){
     Credential c={0};memcpy(c.magic,"SGROUP2",8);snprintf(c.origin,sizeof c.origin,"%s",origin);snprintf(c.token,sizeof c.token,"%s",token);snprintf(c.network,sizeof c.network,"%s",network);snprintf(c.node,sizeof c.node,"%s",account_node);snprintf(c.name,sizeof c.name,"%s",name);
     c.count=cached_count;memcpy(c.peers,cached_peers,cached_count*sizeof *cached_peers);
+#ifndef _WIN32
+    /* owner-only file, written whole to a temporary name, synced, then renamed over the old one */
+    char tmp[MAX_PATH+8];snprintf(tmp,sizeof tmp,"%s.tmp",profile);int ok=0;
+    int f=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
+    if(f>=0){ok=write(f,&c,sizeof c)==(ssize_t)sizeof c&&!fsync(f);ok=!close(f)&&ok;}
+    SecureZeroMemory(&c,sizeof c);
+    if(ok)ok=!rename(tmp,profile);
+    if(!ok)unlink(tmp);return ok;
+#else
     DATA_BLOB plain={sizeof c,(BYTE*)&c},encrypted={0};
     if(!CryptProtectData(&plain,L"Strikers group",NULL,NULL,NULL,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))return 0;
     char tmp[MAX_PATH+8];snprintf(tmp,sizeof tmp,"%s.tmp",profile);
@@ -85,10 +183,15 @@ static int save_credential(const char *name){
     LocalFree(encrypted.pbData);SecureZeroMemory(&c,sizeof c);
     if(ok)ok=MoveFileExA(tmp,profile,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
     if(!ok)DeleteFileA(tmp);return ok;
+#endif
 }
 static void load_credential(void){
     FILE *f=fopen(profile,"rb");if(!f)return;BYTE data[4096];size_t n=fread(data,1,sizeof data,f);int extra=fgetc(f);fclose(f);if(extra!=EOF||!n)return;
+#ifdef _WIN32
     DATA_BLOB encrypted={(DWORD)n,data},plain={0};if(!CryptUnprotectData(&encrypted,NULL,NULL,NULL,NULL,CRYPTPROTECT_UI_FORBIDDEN,&plain))return;
+#else
+    struct {DWORD cbData;BYTE *pbData;} plain={(DWORD)n,data};   /* the file itself (0600), not a DPAPI blob */
+#endif
     /* v1 had only the six character arrays, with no padding or peer directory. */
     const size_t legacy_size=offsetof(Credential,name)+sizeof view.name;
     if(plain.cbData==legacy_size||plain.cbData==sizeof(Credential)){Credential *c=(Credential*)plain.pbData;
@@ -99,7 +202,11 @@ static void load_credential(void){
             strcpy_s(token,sizeof token,c->token);strcpy_s(network,sizeof network,c->network);strcpy_s(account_node,sizeof account_node,c->node);strcpy_s(view.name,sizeof view.name,c->name);
             if(valid){cached_count=c->count;memcpy(cached_peers,c->peers,cached_count*sizeof *cached_peers);}
         }
+#ifdef _WIN32
     }SecureZeroMemory(plain.pbData,plain.cbData);LocalFree(plain.pbData);
+#else
+    }SecureZeroMemory(plain.pbData,plain.cbData);
+#endif
 }
 static int quote(const char *in,char *out,unsigned cap){unsigned n=0;
     for(unsigned i=0;in[i];i++){unsigned char ch=(unsigned char)in[i];if(ch<32)return 0;if(ch=='"'||ch=='\\'){if(n+2>=cap)return 0;out[n++]='\\';}if(n+1>=cap)return 0;out[n++]=(char)ch;}out[n]=0;return 1;}
@@ -154,7 +261,12 @@ static DWORD WINAPI worker(void *unused){
         char code[16],name[129],to[40];int todo;
         AcquireSRWLockExclusive(&lock);todo=action;action=0;strcpy_s(code,sizeof code,join_code);strcpy_s(name,sizeof name,join_name);strcpy_s(to,sizeof to,target);int joined=view.joined;snprintf(view.self,sizeof view.self,"%s",node);ReleaseSRWLockExclusive(&lock);
         if(todo==1){
-            if(!token[0]){BYTE random[32];if(BCryptGenRandom(NULL,random,sizeof random,BCRYPT_USE_SYSTEM_PREFERRED_RNG)){message("Could not create a player credential.");goto complete;}for(int i=0;i<32;i++)sprintf_s(token+2*i,3,"%02x",random[i]);SecureZeroMemory(random,sizeof random);}
+#ifdef _WIN32
+            if(!token[0]){BYTE random[32];if(BCryptGenRandom(NULL,random,sizeof random,BCRYPT_USE_SYSTEM_PREFERRED_RNG)){
+#else
+            if(!token[0]){BYTE random[32];if(svc_random_bytes(random,sizeof random)){
+#endif
+                message("Could not create a player credential.");goto complete;}for(int i=0;i<32;i++)sprintf_s(token+2*i,3,"%02x",random[i]);SecureZeroMemory(random,sizeof random);}
             // Persist BEFORE enrollment: lost response/restart can retry with the same credential.
             if(!save_credential(name)){message("Could not save your private group credential. Check userdata permissions.");goto complete;}
             char escaped[260];if(!quote(name,escaped,sizeof escaped)){message("Use a display name without control characters.");goto complete;}
@@ -200,11 +312,15 @@ static BOOL CALLBACK initialize(PINIT_ONCE o,PVOID a,PVOID *c){
     (void)o;(void)a;(void)c;const GfxOptions *opt=gfx_options();if(!opt->group_service[0])return TRUE;
     snprintf(origin,sizeof origin,"%s",opt->group_service);snprintf(view.code,sizeof view.code,"%s",opt->group_code);view.configured=1;
     if(!endpoint()){message("Group service needs a valid HTTPS address in strikers.ini.");return TRUE;}
+    if(!zt_available()){message("Groups use ZeroTier, which this build of the game does not include.");return TRUE;}
     if(!zt_requested()){message("Set [Network] mode = zerotier in strikers.ini, then restart.");return TRUE;}
     const char *root=getenv("STRIKERS_USERDATA");char local[MAX_PATH];snprintf(local,sizeof local,"%s",root&&*root?root:"../userdata");
     if(!_fullpath(profile,local,sizeof profile)||!strncmp(profile,"\\\\",2)){message("Choose a local userdata folder for your group credential.");return TRUE;}
     for(char *p=profile+3;*p;p++)if(*p=='/'||*p=='\\'){char ch=*p;*p=0;CreateDirectoryA(profile,NULL);*p=ch;}CreateDirectoryA(profile,NULL);
     strncat_s(profile,sizeof profile,"/group-credential.dat",_TRUNCATE);load_credential();
+#ifndef _WIN32
+    if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){message("Could not start group service.");return TRUE;}   /* before the worker thread */
+#endif
     wake=CreateEventA(NULL,FALSE,FALSE,NULL);if(!wake){message("Could not start group service.");return TRUE;}
     message("Enter your invite code and display name, then Join.");
     thread=CreateThread(NULL,0,worker,NULL,0,NULL);if(!thread){CloseHandle(wake);wake=NULL;message("Could not start group service.");return TRUE;}

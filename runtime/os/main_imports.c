@@ -3,13 +3,15 @@
  * Pure object/codec/math helpers remain in sdk.elf; no fake SDK object layouts. */
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
 #include "sdklift.h"
 
 #define A0 c->x[0]
 #define A1 c->x[1]
 #define RET(v) (c->x[0] = (uint64_t)(v))
+#ifdef _WIN32
 BOOLEAN NTAPI SystemFunction036(PVOID, ULONG);
+#endif
 int strikers_heap_range(uint64_t *, uint64_t *);
 void cxxrt_guest_region(uint64_t, uint64_t);
 void cxxrt_mem_changed(uint64_t, uint64_t);
@@ -19,7 +21,12 @@ static void crypto_random(Ctx *c) {
     uint8_t *p = (uint8_t *)(uintptr_t)A0;
     for (uint64_t left = A1; left;) {
         ULONG n = (ULONG)(left > 0x10000000 ? 0x10000000 : left);
-        if (!SystemFunction036(p, n)) guest_trap("cryptographic entropy unavailable", c->x[30] - 4);
+#ifdef _WIN32
+        if (!SystemFunction036(p, n))
+#else
+        if (!plat_random(p, n))
+#endif
+            guest_trap("cryptographic entropy unavailable", c->x[30] - 4);
         p += n; left -= n;
     }
 }

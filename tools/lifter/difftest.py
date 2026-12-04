@@ -9,7 +9,7 @@ state: once by Unicorn, once by the C code recomp.py generates. Final registers,
     python tools/lifter/difftest.py explicit dump-independent merged-family vectors + build + check
     python tools/lifter/difftest.py sample   collect sample words from the listed functions -> samples.json
     python tools/lifter/difftest.py gen      generate difftest_gen.c + tests.json from the samples
-    python tools/lifter/difftest.py build    compile difftest.exe with clang (LLVM_ROOT, default deps/llvm)
+    python tools/lifter/difftest.py build    compile difftest.exe with clang (LLVM_ROOT, default deps/llvm; the system clang on macOS / Linux)
     python tools/lifter/difftest.py check    run difftest.exe and Unicorn, compare; exit code 1 on any failure
     python tools/lifter/difftest.py show <i> registers that differ for one test
     python tools/lifter/difftest.py all      sample + gen + build + check
@@ -27,8 +27,8 @@ Test kinds (column `kind`):
             guest_trap  [added for SMO]
 What is stricter than ssbu-recomp: a sampled word the lifter cannot translate is a FAILURE (ssbu-recomp skipped it).
 What is not tested here, by design (reported per shape): unconditional control transfer (b, bl, blr, br, ret: they
-leave the function and are exercised by the program), svc / system registers / barriers, and sampled exclusive load/store. Explicit paired-exclusive sequences cover the single-thread monitor
-(success, missing/cleared/consumed monitor, changed value), but do not prove multithreaded atomicity.
+leave the function and are exercised by the program), svc / system registers, and sampled exclusive load/store. Explicit paired-exclusive sequences cover the single-thread monitor
+(success, missing/cleared/consumed monitor, changed value). Emission checks cover memory ordering that single-thread execution cannot observe.
 """
 import collections
 import json
@@ -41,6 +41,7 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import recomp
+import toolchain as TC
 from difftest_cases import cases as explicit_cases
 
 T = recomp._T                    # tools/target.py: where the modules and the build folder are
@@ -48,7 +49,7 @@ WORK = os.environ.get('DIFFTEST_WORK') or T.build('difftest')
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(recomp._REPO, 'runtime', 'core')
 LLVM = os.environ.get('LLVM_ROOT', os.path.join(recomp._REPO, 'deps', 'llvm'))
-HOST_EXE = os.environ.get('DIFFTEST_EXE') or os.path.join(WORK, 'difftest.exe')
+HOST_EXE = os.environ.get('DIFFTEST_EXE') or os.path.join(WORK, 'difftest' + TC.EXE)
 
 REGION, REGION_SIZE = 0x7200000000, 0x400000
 CODE, DATA = REGION + 0x200000, REGION + 0x300000
@@ -218,7 +219,7 @@ def assemble_explicit():
     vectors = explicit_cases()
     asm = '.text\n' + '\n'.join(ins for _, seq in vectors for ins in seq) + '\n'
     open('explicit.s', 'w').write(asm)
-    clang = os.path.join(LLVM, 'bin', 'clang.exe')
+    clang = TC.clang()
     subprocess.run([clang, '-target', 'aarch64-none-elf', '-march=armv8-a+crc', '-c',
                     'explicit.s', '-o', 'explicit.o'], check=True)
     obj = open('explicit.o', 'rb').read()
@@ -350,7 +351,7 @@ def classify(fn, w, key):
             return 'branch', stmt
         if mnem in ('b', 'bl', 'blr', 'br', 'ret'):
             return None, 'control transfer out of the function'
-        if stmt.strip() == ';' or (w & 0xfffff0ff) == 0xd503305f or (w & 0xffffffe0) == 0xd53b0020:
+        if stmt.strip() == ';' or mnem in ('dmb', 'dsb', 'clrex') or (w & 0xffffffe0) == 0xd53b0020:
             return 'straight', stmt                       # hint / barrier / clrex: architectural state unchanged
         return None, 'svc / system register access'
     if op0 in (4, 6, 12, 14) and recomp.bits(w, 29, 24) == 8 and not recomp.bits(w, 26, 26):
@@ -405,7 +406,25 @@ def build_tests(explicit_only=False):
     return tests, untranslated, excluded, shape_kind
 
 
+def check_memory_order_emission():
+    fn = recomp.Fn(CODE, CODE + 4, None)
+    # Single-threaded Unicorn runs cannot distinguish an ordered access from a plain one.
+    cases = (
+        ('dmb ish', 0xd5033bbf, '__atomic_thread_fence(__ATOMIC_SEQ_CST)'),
+        ('dsb ish', 0xd5033b9f, '__atomic_thread_fence(__ATOMIC_SEQ_CST)'),
+        ('ldar x0, [x1]', 0xc8dffc20, 'rd_acquire64(c->x[1])'),
+        ('stlr x0, [x1]', 0xc89ffc20, 'wr_release64(c->x[1], c->x[0])'),
+        ('ldaxr x0, [x1]', 0xc85ffc20, 'c->ex_val = rd_acquire64(a)'),
+        ('ldxr x0, [x1]', 0xc85f7c20, 'c->ex_val = rd64(a)'),
+    )
+    for asm, word, expected in cases:
+        stmt = fn.lift(word, CODE)
+        if expected not in stmt:
+            raise SystemExit(f'lifter memory order for {asm}: expected {expected} in {stmt}')
+
+
 def cmd_gen(explicit_only=False):
+    check_memory_order_emission()
     tests, untranslated, excluded, shape_kind = build_tests(explicit_only)
     with open('difftest_gen.c', 'w') as f:
         f.write('/* generated by difftest.py -- do not edit */\n#include "runtime.h"\n\nextern volatile int dt_event;\n\n')
@@ -446,9 +465,14 @@ def cmd_gen(explicit_only=False):
 
 
 def cmd_build():
-    clang = os.path.join(LLVM, 'bin', 'clang.exe')
+    clang = TC.clang()
     host = os.path.join(HERE, 'difftest_host.c')
-    cmd = [clang, '-O0', '-w', '-fno-strict-aliasing', '-I', RUNTIME, 'difftest_gen.c', host, '-o', HOST_EXE]
+    # DIFFTEST_OPT (default -O0) tests the lifted code at the game's own level too, e.g. DIFFTEST_OPT=-O2. Off Windows the
+    # flags of build_main.py are added: arm64 clang fuses a*b+c into one rounding by default (-ffp-contract=on).
+    extra = [] if TC.WINDOWS else ['-ffp-contract=off']
+    cmd = [clang, os.environ.get('DIFFTEST_OPT', '-O0'), '-w', '-fno-strict-aliasing'] + extra + ['-I', RUNTIME, 'difftest_gen.c', host, '-o', HOST_EXE]
+    if not (TC.WINDOWS or TC.MACOS):
+        cmd.append('-lm')
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stdout[-3000:], r.stderr[-3000:])

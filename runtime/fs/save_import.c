@@ -8,8 +8,13 @@
  * The file format is the console's and is the same in all of them: a tagged container (magic F28555EE, version 2,
  * a record table, then the records end to end; tools/audit/inspect_save.py describes it). A file that fails that check
  * is never staged. Paths are UTF-8: the host runs with the UTF-8 code page (tools/release/host.manifest). */
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <commdlg.h>
+#else
+#include "gfx_posix.h"
+#include <SDL3/SDL.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +27,7 @@ extern void *display_hwnd(void);
 #define SAVE_MAX (1u << 20)            /* the game's save is about 8 KB; anything near this is not one */
 
 static int read_file(const char *path, unsigned char **data, unsigned *size) {
+#ifdef _WIN32
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER s; DWORD got = 0; int ok = 0;
@@ -31,6 +37,23 @@ static int read_file(const char *path, unsigned char **data, unsigned *size) {
         else { free(*data); *data = NULL; }
     }
     CloseHandle(f);
+#else
+    char native[MAX_PATH];
+    snprintf(native, sizeof native, "%s", path);
+    plat_path(native);
+    FILE *f = fopen(native, "rb");
+    if (!f) return 0;
+    int ok = 0;
+    struct stat st;
+    if (!fstat(fileno(f), &st) && st.st_size > 0 && st.st_size <= SAVE_MAX && S_ISREG(st.st_mode)) {
+        *data = malloc((size_t)st.st_size);
+        if (*data && fread(*data, 1, (size_t)st.st_size, f) == (size_t)st.st_size) {
+            *size = (unsigned)st.st_size;
+            ok = 1;
+        } else { free(*data); *data = NULL; }
+    }
+    fclose(f);
+#endif
     return ok;
 }
 
@@ -94,7 +117,11 @@ static void each_dir(const char *parent, const char *tail, SaveCandidate *out, i
 
 int save_import_scan(SaveCandidate *out, int max) {
     int count = 0;
+#ifdef _WIN32
     const char *appdata = getenv("APPDATA");
+#else
+    const char *appdata = plat_data_dir();
+#endif
     if (appdata && appdata[0]) {
         static const char *const yuzu_family[][2] = {
             {"yuzu", "yuzu"}, {"eden", "Eden"}, {"citron", "Citron"}, {"sudachi", "Sudachi"}, {"suyu", "Suyu"}, {"torzu", "Torzu"},
@@ -136,9 +163,16 @@ int save_import_stage(const char *path, char *message, unsigned n) {
     CreateDirectoryA(dir, NULL);
     snprintf(file, sizeof file, "%s\\strkrs.save", dir);
     snprintf(temp, sizeof temp, "%s\\strkrs.save.part", dir);
+#ifdef _WIN32
     HANDLE f = CreateFileA(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     DWORD put = 0; int ok = f != INVALID_HANDLE_VALUE && WriteFile(f, b, size, &put, NULL) && put == size && FlushFileBuffers(f);
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+#else
+    plat_path(temp);
+    FILE *f = fopen(temp, "wb");
+    int ok = f && fwrite(b, 1, size, f) == size && !fflush(f) && !fsync(fileno(f));
+    if (f && fclose(f)) ok = 0;
+#endif
     free(b);
     ok = ok && MoveFileExA(temp, file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!ok) { DeleteFileA(temp); snprintf(message, n, "The save could not be copied into this game's folder."); return 0; }
@@ -196,15 +230,22 @@ void save_import_apply(const char *root) {
 void save_import_restart(void) {
     char flag[600];
     snprintf(flag, sizeof flag, "%s\\restart-requested", fs_user_root());
+#ifdef _WIN32
     HANDLE f = CreateFileA(flag, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+#else
+    plat_path(flag);
+    FILE *f = fopen(flag, "wb");
+    if (f) fclose(f);
+#endif
     printf("save-import: restarting to load the staged save\n");
     PostMessageA((HWND)display_hwnd(), WM_CLOSE, 0, 0);
 }
 
 /* The Open dialog runs on its own thread: the overlay keeps drawing while it is open. */
 static volatile LONG g_pick_state;          /* 0 idle, 1 open, 2 chosen, 3 cancelled */
-static char g_pick_path[520];
+static char g_pick_path[MAX_PATH];
+#ifdef _WIN32
 static DWORD WINAPI pick_thread(void *unused) {
     (void)unused;
     wchar_t file[520] = L"strkrs.save";
@@ -218,10 +259,28 @@ static DWORD WINAPI pick_thread(void *unused) {
     else InterlockedExchange(&g_pick_state, 3);
     return 0;
 }
+#else
+static void SDLCALL picked(void *unused, const char *const *files, int filter) {
+    (void)unused; (void)filter;
+    if (files && files[0] && strlen(files[0]) < sizeof g_pick_path) {
+        strcpy(g_pick_path, files[0]);
+        InterlockedExchange(&g_pick_state, 2);
+    } else InterlockedExchange(&g_pick_state, 3);
+}
+static void SDLCALL show_picker(void *unused) {
+    (void)unused;
+    static const SDL_DialogFileFilter filters[] = {{"Save files", "save"}, {"All files", "*"}};
+    SDL_ShowOpenFileDialog(picked, NULL, display_hwnd(), filters, 2, NULL, false);
+}
+#endif
 void save_import_pick_start(void) {
     if (InterlockedCompareExchange(&g_pick_state, 1, 0) != 0) return;
+#ifdef _WIN32
     HANDLE h = CreateThread(NULL, 0, pick_thread, NULL, 0, NULL);
     if (h) CloseHandle(h); else InterlockedExchange(&g_pick_state, 0);
+#else
+    if (!SDL_RunOnMainThread(show_picker, NULL, false)) InterlockedExchange(&g_pick_state, 0);
+#endif
 }
 int save_import_pick_poll(char *path, unsigned n) {
     LONG s = g_pick_state;

@@ -43,8 +43,12 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "plat.h"
+#ifdef _WIN32
 #include <GL/gl.h>
+#else
+#include "gl_posix.h"                                  /* OpenGL 1.1 types; the OpenGL back end is Windows-only */
+#endif
 #include "host_cpu.h"
 #include "hostrt.h"
 #include "mx_translate.h"
@@ -675,7 +679,13 @@ static LONG64 g_slot_releases, g_slot_unknown;     /* agl releases seen; finaliz
  * back), hence the guarded read (VirtualQuery is slow in this process: tens of milliseconds a call while loading). */
 static int tex_held_by_maker(const Tex *t) {
     if (!t->guest) return 0;
+#ifdef _WIN32
     __try { return rd32(t->guest + 8) == K_TEX && rd64(t->guest) == (uint64_t)(uintptr_t)t; } __except (1) { return 0; }
+#else
+    int held = 0;
+    PLAT_TRY { held = rd32(t->guest + 8) == K_TEX && rd64(t->guest) == (uint64_t)(uintptr_t)t; } PLAT_EXCEPT { held = 0; } PLAT_END
+    return held;
+#endif
 }
 static void pool_ent_release(TexPoolEnt *e) {       /* g_pool_lock held exclusively: the entry no longer names its texture for agl */
     Tex *t = e->tex;
@@ -836,6 +846,13 @@ static uint64_t mem_hash(const uint8_t *p, size_t n, int full) {
  * NVN textures on the same storage), so every written page gets a stamp in a table and a texture compares the newest stamp
  * of its pages with the stamp it saw last. Memory that is not write-watched (the image's own data, host heap) is hashed
  * as before. STRIKERS_NO_WRITEWATCH=1 restores the old behaviour everywhere. Render thread only. */
+#if !defined(_WIN32) && !defined(WRITE_WATCH_FLAG_RESET)
+/* macOS and Linux have no write watch (nothing like MEM_WRITE_WATCH): the question always fails, so every texture range
+ * counts as not watched and is hashed, the rule for memory without a watch above (correct; costs the hashing). */
+#define WRITE_WATCH_FLAG_RESET 1u
+static UINT GetWriteWatch(DWORD flags, void *base, SIZE_T n, void **pages, ULONG_PTR *count, ULONG *gran) { (void)flags; (void)base; (void)n; (void)pages; (void)gran; *count = 0; return 1; }
+static UINT ResetWriteWatch(void *base, SIZE_T n) { (void)base; (void)n; return 1; }
+#endif
 #define WW_SLOTS (1u << 20)
 static struct { uint64_t page; uint64_t stamp; } *g_ww_tab;
 static uint64_t g_ww_stamp, g_ww_used, g_ww_floor;       /* g_ww_floor: stamp given to every page when the table had to be emptied */
@@ -3711,13 +3728,32 @@ static void save_bmp(const char *path, Tex *t) {
 }
 
 /* Frame times (present to present) of the last 300 frames and CPU time per thread, printed with the frame-rate line. */
+#ifdef _WIN32
 #include <tlhelp32.h>
+#endif
 static double g_pf_ft[300];
 static struct { DWORD tid; ULONGLONG cpu; } g_pf_thr[512];
 static int g_pf_nthr;
 static DWORD g_pf_main_tid;
 const char *guest_thread_name_of(DWORD tid);                             /* os_threads.c */
 static int pf_cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+#ifndef _WIN32
+static void pf_threads(double frames) {          /* macOS and Linux: the thread list of gfx_posix.h (names: the threads' own) */
+    static GfxThread now[512];
+    struct { DWORD tid; double ms; char desc[48]; } top[512];
+    int n = 0, nn = gfx_threads(now, 512);
+    double total = 0;
+    for (int k = 0; k < nn; k++) {
+        ULONGLONG cpu = now[k].cpu_ns / 100, prev = 0;           /* in 100 ns, as GetThreadTimes */
+        int i;
+        for (i = 0; i < g_pf_nthr && g_pf_thr[i].tid != now[k].tid; i++) {}
+        if (i < g_pf_nthr) prev = g_pf_thr[i].cpu; else if (g_pf_nthr < 512) { g_pf_thr[g_pf_nthr].tid = now[k].tid; i = g_pf_nthr++; }
+        if (i < 512) g_pf_thr[i].cpu = cpu;
+        top[n].tid = now[k].tid; top[n].ms = (double)(cpu - prev) / 10000.0 / frames; total += top[n].ms;
+        snprintf(top[n].desc, sizeof top[n].desc, "%s", now[k].name);
+        n++;
+    }
+#else
 static void pf_threads(double frames) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     THREADENTRY32 te;
@@ -3753,6 +3789,7 @@ static void pf_threads(double frames) {
         CloseHandle(h);
     }
     CloseHandle(snap);
+#endif
     printf("nvn_perf: cpu ms/frame by thread (all %.1f):", total);
     for (int k = 0; k < 10; k++) {
         int best = -1;
@@ -4091,6 +4128,10 @@ void nvn_gl_start(void *hwnd) {
         if (e && e[0] && strcmp(e, "gl") && strcmp(e, "vk")) { printf("nvn: STRIKERS_RENDERER=%s is not a renderer (gl, vk)\n", e); fflush(stdout); ExitProcess(5); }
         /* VULKAN IS THE DEFAULT. STRIKERS_RENDERER=gl|vk wins; else renderer = vulkan | opengl of config\strikers_graphics.ini. */
         g_vk = e && e[0] ? !strcmp(e, "vk") : !gfx_options()->renderer;
+#ifndef _WIN32
+        if (!g_vk) printf("nvn: the OpenGL renderer is Windows-only (it needs WGL and NVIDIA's OpenGL extensions): Vulkan is used\n");
+        g_vk = 1;
+#endif
         g_rb = g_vk ? &rb_vk : &rb_gl;
         printf("nvn: renderer: %s (%s)\n", g_vk ? "Vulkan (nvn_vk.c)" : "OpenGL (nvn_gl.c)", e && e[0] ? "STRIKERS_RENDERER" : "strikers_graphics.ini; the default is Vulkan");
     }
@@ -4478,7 +4519,11 @@ static void tex_finalize(Ctx *c) {
          * is a slot that names this texture */
         int32_t id = -1;
         int released = 0, own = 0;
-        __try { id = (int32_t)rd32(A0 + 0xc0); own = rd8(A0 + 0xc4) & 1; } __except (1) { own = 0; }     /* past the 0xc0 bytes of an NVNtexture: an object of another kind may end there */
+#ifdef _WIN32
+        __try { id = (int32_t)rd32(A0 + 0xc0); own = rd8(A0 + 0xc4) & 1; } __except (1) { own = 0; }
+#else
+        PLAT_TRY { id = (int32_t)rd32(A0 + 0xc0); own = rd8(A0 + 0xc4) & 1; } PLAT_EXCEPT { own = 0; } PLAT_END
+#endif     /* past the 0xc0 bytes of an NVNtexture: an object of another kind may end there */
         if (own && id >= 0) {
             AcquireSRWLockExclusive(&g_pool_lock);
             for (int i = 0; i < g_ntpools && !released; i++) {

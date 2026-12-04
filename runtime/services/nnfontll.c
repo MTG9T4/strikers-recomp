@@ -65,7 +65,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "plat.h"
 #ifndef FONTLL_TEST
 #include "host_cpu.h"
 #include "hostrt.h"
@@ -85,6 +85,9 @@
 #define ERR_BAD_BOLD 0x265
 #define ERR_BAD_FLAG 0x264
 
+#ifndef _WIN32
+#define LF_FACESIZE 32                            /* the face name's room, as GDI's LOGFONT has it */
+#endif
 #define FLAG_OUTLINED_FILLED 0x40u
 #define FLAG_OUTLINED_UNFILLED 0x80u
 
@@ -99,7 +102,9 @@ typedef struct {
     const uint8_t *head, *hhea, *os2, *hmtx, *cmap, *sub, *kern, *gpos, *nametab;
     uint32_t kern_len, gpos_len, cmap_len;
     int sub_format;
+#ifdef _WIN32
     HFONT hfont;
+#endif
     int gdi;                                      /* 0 not tried, 1 usable, -1 unusable */
     volatile LONG64 drawn;                        /* glyph maps made from this font (fontll_report) */
     volatile LONG seen[0x10000 / 32];             /* which characters of the Basic Multilingual Plane were drawn */
@@ -123,8 +128,10 @@ static Engine g_engines[MAX_ENGINES];
 static FontData g_fontdata[MAX_FONTDATA];
 static int g_fontdata_count;
 static CRITICAL_SECTION g_lock;                   /* GDI, the font list and the engine table */
+#ifdef _WIN32
 static HDC g_dc;
 static const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+#endif
 
 static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -292,7 +299,11 @@ static FontData *font_data(const uint8_t *data, uint32_t index) {
     const char *dump = getenv("STRIKERS_FONTDUMP");
     if (dump) {
         char path[MAX_PATH];
+#ifdef _WIN32
         snprintf(path, sizeof path, "%s\\%s.%s", dump, f->name, f->cff ? "otf" : "ttf");
+#else
+        snprintf(path, sizeof path, "%s/%s.%s", dump, f->name, f->cff ? "otf" : "ttf");
+#endif
         FILE *out = fopen(path, "wb");
         if (out) { fwrite(f->data, 1, size, out); fclose(out); }
     }
@@ -312,6 +323,7 @@ static void path_close(Path *path) {
     if (path->contours == path->ccap) { path->ccap = path->ccap ? path->ccap * 2 : 16; path->end = realloc(path->end, (size_t)path->ccap * sizeof(int)); }
     path->end[path->contours++] = path->n;
 }
+#ifdef _WIN32
 static double fx(FIXED v) { return v.value + v.fract / 65536.0; }
 
 /* Makes GDI able to draw from this font file; verifies that the face GDI selects really is this file. */
@@ -403,6 +415,130 @@ static void glyph_path(FontData *f, uint32_t glyph, const int32_t *m, Path *path
     }
     LeaveCriticalSection(&g_lock);
 }
+#else
+/* macOS and Linux have no GDI: the outline is read straight from the font's glyf table (TrueType quadratic contours,
+ * composite glyphs resolved), in font units. That is the outline GDI's GetGlyphOutline returns unhinted at one unit
+ * per pixel, flattened the same way as its TT_PRIM_QSPLINE records above. CFF outlines (.otf files) are not read
+ * here: a CFF font's glyphs are blank, said once in the log. */
+static const uint8_t *glyf_data(const FontData *f, uint32_t glyph, uint32_t *len) {
+    uint32_t loca_len = 0, glyf_len = 0;
+    const uint8_t *loca = table(f, "loca", &loca_len), *glyf = table(f, "glyf", &glyf_len);
+    if (!loca || !glyf || glyph >= (uint32_t)f->glyphs || glyf + glyf_len > f->data + f->size || loca + loca_len > f->data + f->size) return NULL;
+    uint32_t a, b;
+    if (s16(f->head + 50)) { if ((glyph + 2) * 4 > loca_len) return NULL; a = be32(loca + glyph * 4); b = be32(loca + glyph * 4 + 4); }
+    else { if ((glyph + 2) * 2 > loca_len) return NULL; a = be16(loca + glyph * 2) * 2; b = be16(loca + glyph * 2 + 2) * 2; }
+    if (b <= a || b > glyf_len || b - a < 10) return NULL;              /* an empty glyph (a space) has no data */
+    *len = b - a;
+    return glyf + a;
+}
+typedef struct { double a, b, c, d, e, f; } GlyfXform;                 /* x' = a x + c y + e, y' = b x + d y + f (font units) */
+static void glyf_path(FontData *f, uint32_t glyph, const GlyfXform *t, const double *m, double pixels, Path *path, int depth) {
+    uint32_t len;
+    const uint8_t *g = glyf_data(f, glyph, &len), *end = g ? g + len : NULL;
+    if (!g || depth > 8) return;
+    int contours = s16(g);
+#define TX(px, py) ((px) * m[0] + (py) * m[1])
+#define TY(px, py) ((px) * m[2] + (py) * m[3])
+    if (contours < 0) {                                                 /* composite: each component under its transform */
+        const uint8_t *p = g + 10;
+        for (int more = 1; more && p + 4 <= end;) {
+            uint32_t flags = be16(p), part = be16(p + 2);
+            double dx = 0, dy = 0, a = 1, b = 0, c = 0, d = 1;
+            p += 4;
+            if (flags & 1) { if (p + 4 > end) break; dx = s16(p); dy = s16(p + 2); p += 4; }
+            else { if (p + 2 > end) break; dx = (int8_t)p[0]; dy = (int8_t)p[1]; p += 2; }
+            if (!(flags & 2)) dx = dy = 0;                              /* point matching: rare, placed unmoved */
+            if (flags & 8) { if (p + 2 > end) break; a = d = s16(p) / 16384.0; p += 2; }
+            else if (flags & 0x40) { if (p + 4 > end) break; a = s16(p) / 16384.0; d = s16(p + 2) / 16384.0; p += 4; }
+            else if (flags & 0x80) { if (p + 8 > end) break; a = s16(p) / 16384.0; b = s16(p + 2) / 16384.0; c = s16(p + 4) / 16384.0; d = s16(p + 6) / 16384.0; p += 8; }
+            GlyfXform u = {t->a * a + t->c * b, t->b * a + t->d * b, t->a * c + t->c * d, t->b * c + t->d * d,
+                           t->a * dx + t->c * dy + t->e, t->b * dx + t->d * dy + t->f};
+            glyf_path(f, part, &u, m, pixels, path, depth + 1);
+            more = (flags & 0x20) != 0;
+        }
+        return;
+    }
+    if (g + 10 + contours * 2 + 2 > end) return;
+    const uint8_t *ends = g + 10;
+    int points = contours ? (int)be16(ends + (contours - 1) * 2) + 1 : 0;
+    const uint8_t *p = ends + contours * 2;
+    p += 2 + be16(p);                                                   /* the instructions */
+    if (points <= 0 || p > end) return;
+    uint8_t *fl = malloc((size_t)points);
+    double *px = malloc(sizeof(double) * (size_t)points * 2), *py = px ? px + points : NULL;
+    if (!fl || !px) { free(fl); free(px); return; }
+    int ok = 1;
+    for (int i = 0; i < points && ok;) {
+        if (p >= end) { ok = 0; break; }
+        uint8_t v = *p++; int rep = 1;
+        if (v & 8) { if (p >= end) { ok = 0; break; } rep += *p++; }
+        while (rep-- && i < points) fl[i++] = v;
+    }
+    for (int axis = 0; axis < 2 && ok; axis++) {                        /* x then y: short (with sign bit) or same-or-word */
+        int value = 0;
+        uint8_t is_short = axis ? 4 : 2, same = axis ? 0x20 : 0x10;
+        for (int i = 0; i < points; i++) {
+            if (fl[i] & is_short) { if (p >= end) { ok = 0; break; } value += (fl[i] & same) ? *p : -(int)*p; p++; }
+            else if (!(fl[i] & same)) { if (p + 2 > end) { ok = 0; break; } value += s16(p); p += 2; }
+            (axis ? py : px)[i] = value;
+        }
+    }
+    /* each contour with the implied on-curve midpoints between two control points made explicit, walked from an
+     * on-curve point: an on-curve point is a line to it, a control point a quadratic curve to the on-curve one after it */
+    double *ex = ok ? malloc(sizeof(double) * (size_t)points * 4) : NULL, *ey = ex ? ex + points * 2 : NULL;
+    uint8_t *eon = ex ? malloc((size_t)points * 2) : NULL;
+    for (int k = 0, first = 0; k < contours && eon; k++) {
+        int last = (int)be16(ends + k * 2);
+        if (last < first || last >= points) break;
+        int n = last - first + 1, m2 = 0;
+        for (int i = 0; i < n; i++) {
+            int a0 = first + i, a1 = first + (i + 1) % n;
+            ex[m2] = t->a * px[a0] + t->c * py[a0] + t->e; ey[m2] = t->b * px[a0] + t->d * py[a0] + t->f; eon[m2++] = fl[a0] & 1;
+            if (!(fl[a0] & 1) && !(fl[a1] & 1)) {
+                double x1 = t->a * px[a1] + t->c * py[a1] + t->e, y1 = t->b * px[a1] + t->d * py[a1] + t->f;
+                ex[m2] = (ex[m2 - 1] + x1) / 2; ey[m2] = (ey[m2 - 1] + y1) / 2; eon[m2++] = 1;
+            }
+        }
+        int s0 = -1;
+        for (int i = 0; i < m2; i++) if (eon[i]) { s0 = i; break; }
+        first = last + 1;
+        if (s0 < 0) continue;                                           /* a lone control point draws nothing */
+        double x0 = ex[s0], y0 = ey[s0];
+        path_point(path, TX(x0, y0), TY(x0, y0));
+        for (int j = 1; j <= m2; j++) {
+            int i = (s0 + j) % m2;
+            if (eon[i]) { x0 = ex[i]; y0 = ey[i]; path_point(path, TX(x0, y0), TY(x0, y0)); continue; }
+            int ni = (s0 + j + 1) % m2;                                 /* on-curve: midpoints were made explicit above */
+            double x1 = ex[i], y1 = ey[i], x2 = ex[ni], y2 = ey[ni];
+            double len2 = (fabs(x1 - x0) + fabs(y1 - y0) + fabs(x2 - x1) + fabs(y2 - y1)) * pixels;
+            int steps = 2 + (int)(len2 / 3.0);
+            if (steps > 32) steps = 32;
+            for (int q = 1; q <= steps; q++) {
+                double tt = (double)q / steps, u = 1 - tt, qx = u * u * x0 + 2 * u * tt * x1 + tt * tt * x2, qy = u * u * y0 + 2 * u * tt * y1 + tt * tt * y2;
+                path_point(path, TX(qx, qy), TY(qx, qy));
+            }
+            x0 = x2; y0 = y2;
+            j++;
+        }
+        path_close(path);
+    }
+    free(ex); free(eon);
+#undef TX
+#undef TY
+    free(fl); free(px);
+}
+static void glyph_path(FontData *f, uint32_t glyph, const int32_t *m, Path *path) {
+    EnterCriticalSection(&g_lock);
+    if (f->cff) { if (!f->gdi) { f->gdi = -1; printf("nn::fontll: font \"%s\" has CFF outlines, which this build cannot draw: its glyphs will be blank\n", f->name); } }
+    else {
+        double mm[4] = {m[0] / 65536.0 / f->upem, m[1] / 65536.0 / f->upem, m[2] / 65536.0 / f->upem, m[3] / 65536.0 / f->upem};
+        double pixels = fabs(mm[0]) > fabs(mm[3]) ? fabs(mm[0]) : fabs(mm[3]);
+        GlyfXform id = {1, 0, 0, 1, 0, 0};
+        glyf_path(f, glyph, &id, mm, pixels, path, 0);
+    }
+    LeaveCriticalSection(&g_lock);
+}
+#endif
 
 /* ---------------------------------------------------------------- scan conversion (exact area coverage) */
 static void cover_line(float *acc, int w, int h, double x0, double y0, double x1, double y1) {
@@ -1081,7 +1217,9 @@ static const ImportDef fontll_imports[] = {
 
 void register_fontll_imports(void) {
     InitializeCriticalSection(&g_lock);
+#ifdef _WIN32
     g_dc = CreateCompatibleDC(NULL);
+#endif
     register_imports(fontll_imports, (int)(sizeof fontll_imports / sizeof fontll_imports[0]));
 }
 
@@ -1115,7 +1253,9 @@ void fontll_report(FILE *out) {
 int main(int argc, char **argv) {
     if (argc < 4) { printf("usage: fonttest <font> <pixels> <text|U+xxxx> [outline width] [pgm prefix]\n"); return 1; }
     InitializeCriticalSection(&g_lock);
+#ifdef _WIN32
     g_dc = CreateCompatibleDC(NULL);
+#endif
     FILE *in = fopen(argv[1], "rb");
     if (!in) return 1;
     fseek(in, 0, SEEK_END);
@@ -1149,6 +1289,7 @@ int main(int argc, char **argv) {
     else for (const char *p = argv[3]; *p && n < 256; p++) codes[n++] = (uint8_t)*p;
     for (int i = 0; i < n; i++) {
         uint32_t glyph = map_char(f, codes[i]);
+#ifdef _WIN32
         GLYPHMETRICS gm;
         memset(&gm, 0, sizeof gm);
         gdi_prepare(f);
@@ -1159,6 +1300,10 @@ int main(int argc, char **argv) {
         GetGlyphIndicesW(g_dc, &ch, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS);
         printf("U+%04X glyph %u (GDI says %u)  hmtx advance %d units (GDI at em size: %d) = %.4f px -> i_dx %d", codes[i], glyph, gi, advance_units(f, glyph), gm.gmCellIncX,
                advance_fixed(&e, f, glyph) / 65536.0, (advance_fixed(&e, f, glyph) + 0x8000) >> 16);
+#else
+        printf("U+%04X glyph %u  hmtx advance %d units = %.4f px -> i_dx %d", codes[i], glyph, advance_units(f, glyph),
+               advance_fixed(&e, f, glyph) / 65536.0, (advance_fixed(&e, f, glyph) + 0x8000) >> 16);
+#endif
         if (i + 1 < n) printf("  kern with next: table %.3f px, GPOS raw %d units -> %d px", kern_fixed(&e, f, codes[i], codes[i + 1]) / 65536.0, otf_raw(f, list.v, list.n, codes[i], codes[i + 1]),
                               otf_scale(otf_raw(f, list.v, list.n, codes[i], codes[i + 1]), 1.0f / (float)f->upem, (uint32_t)atoi(argv[2])));
         printf("\n");

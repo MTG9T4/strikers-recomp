@@ -1,21 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Internet rooms: Local Wireless through the Strikers relay. See relay_transport.h and server/relay/strikers_relay.py
  * (the protocol). One UDP socket connected to the relay; no other address is ever sent to. */
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
-#include <windows.h>
+#include "plat.h"
 #include <wincrypt.h>
+#else
+#include "plat.h"
+#include "net_compat.h"   /* BSD sockets behind the Winsock names; same relay protocol */
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "relay_transport.h"
 #include "zt_transport.h"
+#ifdef _WIN32
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"advapi32.lib")
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR,12)
+#endif
 #endif
 /* The project's relay, host[:port]. strikers.ini [Network] relay = (or STRIKERS_RELAY) names another one. A name, not an
  * address: the relay can move (or come online after a release) by changing its DNS record, and the game looks the name
@@ -31,7 +38,9 @@ enum { R_HELLO=1, R_WELCOME, R_HOST, R_UNHOST, R_LIST, R_ROOM, R_LIST_END, R_SEN
 #define R_HELLO_MS 1000
 #define R_PING_MS 2000
 #define R_LOST_MS 10000
+#ifdef _WIN32
 extern int rand_s(unsigned int *);
+#endif
 static SRWLOCK relay_lock=SRWLOCK_INIT;
 static struct {
     SOCKET fd;
@@ -54,12 +63,49 @@ static void relay_set_state(int state,const char *message) {
 }
 int relay_requested(void){return zt_relay_mode()&&!zt_requested();}
 
+#ifndef _WIN32
+/* SHA-256 (FIPS 180-4) for the room hash: no CryptoAPI here, and the hash is tiny and must match strikers_relay.py's */
+typedef struct {uint32_t h[8];uint8_t block[64];uint64_t bytes;unsigned used;} RelaySha;
+static const uint32_t relay_sha_k[64]={
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+    0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+    0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+    0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+#define RELAY_ROR(x,n) (((x)>>(n))|((x)<<(32-(n))))
+static void relay_sha_block(RelaySha *s,const uint8_t *p){
+    uint32_t w[64],a,b,c,d,e,f,g,h;
+    for(int i=0;i<16;i++)w[i]=(uint32_t)p[4*i]<<24|(uint32_t)p[4*i+1]<<16|(uint32_t)p[4*i+2]<<8|p[4*i+3];
+    for(int i=16;i<64;i++){uint32_t s0=RELAY_ROR(w[i-15],7)^RELAY_ROR(w[i-15],18)^(w[i-15]>>3),s1=RELAY_ROR(w[i-2],17)^RELAY_ROR(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}
+    a=s->h[0];b=s->h[1];c=s->h[2];d=s->h[3];e=s->h[4];f=s->h[5];g=s->h[6];h=s->h[7];
+    for(int i=0;i<64;i++){
+        uint32_t t1=h+(RELAY_ROR(e,6)^RELAY_ROR(e,11)^RELAY_ROR(e,25))+((e&f)^(~e&g))+relay_sha_k[i]+w[i];
+        uint32_t t2=(RELAY_ROR(a,2)^RELAY_ROR(a,13)^RELAY_ROR(a,22))+((a&b)^(a&c)^(b&c));
+        h=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
+    }
+    s->h[0]+=a;s->h[1]+=b;s->h[2]+=c;s->h[3]+=d;s->h[4]+=e;s->h[5]+=f;s->h[6]+=g;s->h[7]+=h;
+}
+static void relay_sha_init(RelaySha *s){static const uint32_t h0[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};memcpy(s->h,h0,sizeof h0);s->bytes=0;s->used=0;}
+static void relay_sha_add(RelaySha *s,const uint8_t *p,size_t n){
+    s->bytes+=n;
+    while(n){unsigned take=64-s->used;if(take>n)take=(unsigned)n;memcpy(s->block+s->used,p,take);s->used+=take;p+=take;n-=take;if(s->used==64){relay_sha_block(s,s->block);s->used=0;}}
+}
+static void relay_sha_end(RelaySha *s,uint8_t out[32]){
+    uint64_t bits=s->bytes*8;uint8_t pad=0x80,zero=0,len[8];
+    relay_sha_add(s,&pad,1);while(s->used!=56)relay_sha_add(s,&zero,1);
+    for(int i=0;i<8;i++)len[i]=(uint8_t)(bits>>(56-8*i));relay_sha_add(s,len,8);
+    for(int i=0;i<8;i++){out[4*i]=(uint8_t)(s->h[i]>>24);out[4*i+1]=(uint8_t)(s->h[i]>>16);out[4*i+2]=(uint8_t)(s->h[i]>>8);out[4*i+3]=(uint8_t)s->h[i];}
+}
+#undef RELAY_ROR
+#endif
 /* SHA-256("Strikers room key:" + key), first 16 bytes; zeros for no key. strikers_relay.py relay_room_hash does the same. */
 static void relay_room_hash(const char *key,uint8_t out[16]) {
     memset(out,0,16);
     while(*key&&isspace((unsigned char)*key))key++;
     size_t n=strlen(key);while(n&&isspace((unsigned char)key[n-1]))n--;
     if(!n)return;
+#ifdef _WIN32
     HCRYPTPROV provider=0;HCRYPTHASH hash=0;BYTE digest[32];DWORD size=sizeof digest;
     static const char prefix[]="Strikers room key:";
     if(CryptAcquireContextA(&provider,NULL,NULL,PROV_RSA_AES,CRYPT_VERIFYCONTEXT)&&CryptCreateHash(provider,CALG_SHA_256,0,0,&hash)&&
@@ -67,6 +113,11 @@ static void relay_room_hash(const char *key,uint8_t out[16]) {
        CryptGetHashParam(hash,HP_HASHVAL,digest,&size,0)&&size==32)memcpy(out,digest,16);
     else memset(out,0xff,16); /* no SHA-256: a room nobody else can be in, never the public room */
     if(hash)CryptDestroyHash(hash);if(provider)CryptReleaseContext(provider,0);
+#else
+    static const char prefix[]="Strikers room key:";
+    RelaySha s;relay_sha_init(&s);relay_sha_add(&s,(const uint8_t*)prefix,sizeof prefix-1);relay_sha_add(&s,(const uint8_t*)key,n);
+    uint8_t digest[32];relay_sha_end(&s,digest);memcpy(out,digest,16);
+#endif
 }
 /* Lock held. A datagram to the relay: header, body. */
 static int relay_datagram(int type,const void *a,unsigned an,const void *b,unsigned bn) {
@@ -118,7 +169,11 @@ int relay_open(uint64_t build) {
         if(RS.fd!=INVALID_SOCKET)closesocket(RS.fd);RS.fd=INVALID_SOCKET;if(RS.wsa){WSACleanup();RS.wsa=0;}
         relay_set_state(3,"Internet rooms could not open a network socket.");ReleaseSRWLockExclusive(&relay_lock);return 0;
     }
+#ifdef _WIN32
     WSAIoctl(RS.fd,SIO_UDP_CONNRESET,&no,sizeof no,NULL,0,&ignored,NULL,NULL);
+#else
+    (void)no;(void)ignored;   /* a connected BSD UDP socket reports ICMP port-unreachable as ECONNREFUSED: relay_recv skips it */
+#endif
     RS.open=1;RS.resolved=0;relay_new_session();
     LONG generation=InterlockedIncrement(&RS.generation);
     RelayResolve *r=calloc(1,sizeof *r);char *colon=strrchr(name,':');
@@ -166,7 +221,12 @@ int relay_recv(uint32_t *token,void *data,unsigned cap) {
     AcquireSRWLockExclusive(&relay_lock);
     while(RS.open&&RS.resolved&&result<0) {
         int n=recv(RS.fd,(char*)b,sizeof b,0);
+#ifdef _WIN32
         if(n<0){if(WSAGetLastError()==WSAECONNRESET||WSAGetLastError()==WSAEMSGSIZE)continue;break;}
+#else
+        if(n<0){if(errno==ECONNREFUSED||errno==ECONNRESET||errno==EMSGSIZE||errno==EINTR)continue;break;}
+        if(n==(int)sizeof b)continue;   /* BSD truncates an oversized datagram silently; Winsock drops it (WSAEMSGSIZE) */
+#endif
         if(n<R_SERVER_HEADER||memcmp(b,"SRL1",4))continue;
         uint64_t now=GetTickCount64();int type=b[4];uint32_t field=rl32(b+8);unsigned size=(unsigned)n-R_SERVER_HEADER;const uint8_t *p=b+R_SERVER_HEADER;
         if(type==R_WELCOME) {

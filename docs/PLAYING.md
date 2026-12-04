@@ -243,6 +243,9 @@ Send. **F9** saves the same report in `userdata\reports` without sending it.
 - **The game will not launch:** make sure the ZIP was completely extracted and
   setup finished. Send `userdata\last-game.log` to the organizer. A graphics
   driver without Vulkan support cannot run this renderer.
+- **Brief pauses while shaders compile:** in **F1 > Settings > Graphics**, set
+  **Shader compilation** to **Skip draws until shaders are ready**, save, and restart.
+  Parts of the scene can briefly disappear while their shaders compile.
 - **The game crashes:** the launcher saves a crash report in
   `userdata\crashes` and asks whether to send it to the developer. **Yes**
   sends the game's log, the crash report and a memory snapshot of the game when

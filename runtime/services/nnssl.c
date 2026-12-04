@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Upstream: smo-recomp/runtime/services/nnsocket.inc (0414341471307605b8cb5d0c1a9928db5fe84e07).
  * SSL object scaffolding. Network operations deliberately fail offline; no TLS session exists. */
+#ifdef _WIN32
 #include <winsock2.h>
+#else
+#include "net_compat.h"
+#endif
 #include <stdlib.h>
 #include "network_policy.h"
 #include "nnssl_online.inc"

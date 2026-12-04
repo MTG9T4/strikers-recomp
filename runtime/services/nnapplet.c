@@ -4,7 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include <wchar.h>
+#include "plat.h"
 #include "sdklift.h"
 
 #define A0 (c->x[0])
@@ -97,6 +98,7 @@ typedef struct {
     wchar_t text[SWKBD_MAX_CHARS + 2];
 } KbdDialog;
 
+#ifdef _WIN32
 #define IDC_EDIT 1001
 #define IDC_INFO 1002
 static INT_PTR CALLBACK kbd_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -160,6 +162,89 @@ static int kbd_run_dialog(KbdDialog *k) {
     if (r == -1) { printf("nn::swkbd: the text dialog could not be created (error %lu); answered as cancelled\n", GetLastError()); return 0; }
     return (int)r;
 }
+#else
+/* macOS and Linux: the system's own text-entry dialog, run as a separate program (osascript on macOS; zenity or kdialog
+ * on Linux) with the texts passed as arguments, never through a shell. Its standard output is the text; any other
+ * outcome (cancelled, closed, no such program) answers as cancelled, as a dialog that could not be created does. */
+#include <spawn.h>
+#include <sys/wait.h>
+#include <errno.h>
+extern char **environ;
+static int kbd_spawn(const char *const *argv, char *out, size_t cap) {
+    int pipefd[2];
+    if (pipe(pipefd)) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+    pid_t pid;
+    int e = posix_spawnp(&pid, argv[0], &fa, NULL, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (e) { close(pipefd[0]); return -1; }
+    size_t used = 0;
+    for (;;) {
+        ssize_t n = read(pipefd[0], out + used, cap - 1 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+        if (used == cap - 1) { char sink[256]; while (read(pipefd[0], sink, sizeof sink) > 0) {} break; }
+    }
+    out[used] = 0;
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (used && out[used - 1] == '\n') out[--used] = 0;  /* the dialog programs end the answer with a newline */
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+static void kbd_utf8(char *out, size_t cap, const wchar_t *w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    if (n <= 0) out[0] = 0;
+    out[cap - 1] = 0;
+}
+static int kbd_run_dialog(KbdDialog *k) {
+    char info[2048] = "", initial[SWKBD_MAX_CHARS * 4 + 4], answer[SWKBD_MAX_CHARS * 4 + 64], part[1024];
+    const wchar_t *parts[3] = {k->header, k->sub, k->guide};
+    for (int i = 0; i < 3; i++) if (parts[i][0]) {
+        kbd_utf8(part, sizeof part, parts[i]);
+        snprintf(info + strlen(info), sizeof info - strlen(info), "%s%s", info[0] ? "\n" : "", part);
+    }
+    if (!info[0]) snprintf(info, sizeof info, "Enter text");
+    kbd_utf8(initial, sizeof initial, k->initial);
+    for (;;) {
+        int r = -1;
+#ifdef PLAT_MACOS
+        const char *argv[] = {"osascript", "-e", "on run argv", "-e", "activate", "-e",
+                              k->password ? "return text returned of (display dialog (item 1 of argv) default answer (item 2 of argv) with title \"Software keyboard (strikers-recomp)\" with hidden answer)"
+                                          : "return text returned of (display dialog (item 1 of argv) default answer (item 2 of argv) with title \"Software keyboard (strikers-recomp)\")",
+                              "-e", "end run", info, initial, NULL};
+        r = kbd_spawn(argv, answer, sizeof answer);
+#else
+        const char *zenity[] = {"zenity", "--entry", "--title=Software keyboard (strikers-recomp)", "--text", info, "--entry-text", initial,
+                                k->password ? "--hide-text" : NULL, NULL};
+        r = kbd_spawn(zenity, answer, sizeof answer);
+        if (r < 0 || r == 127) {
+            const char *kdialog[] = {"kdialog", "--title", "Software keyboard (strikers-recomp)", k->password ? "--password" : "--inputbox", info,
+                                     k->password ? NULL : initial, NULL};
+            r = kbd_spawn(kdialog, answer, sizeof answer);
+        }
+#endif
+        if (r < 0 || r == 127) { printf("nn::swkbd: no text dialog program could be run; answered as cancelled\n"); return 0; }
+        if (r != 0) return 0;                              /* cancelled or closed */
+        int n = MultiByteToWideChar(CP_UTF8, 0, answer, -1, k->text, SWKBD_MAX_CHARS + 1);
+        if (n <= 0) k->text[0] = 0;
+        k->text[k->max_len < SWKBD_MAX_CHARS ? k->max_len : SWKBD_MAX_CHARS] = 0;   /* the edit box's limit */
+        if ((int)wcslen(k->text) >= k->min_len) return 1;
+        snprintf(initial, sizeof initial, "%s", answer); /* too short: asked again, as the dialog keeps itself open */
+    }
+}
+static int kbd_message(const wchar_t *message, int yes_no) {
+    char text[4096];
+    kbd_utf8(text, sizeof text, message);
+    return MessageBoxA(NULL, text, "Software keyboard", yes_no ? MB_YESNO : MB_OK | MB_ICONWARNING) == IDYES;
+}
+#endif
 static void copy_w(wchar_t *dst, uint64_t src, int max) {
     int i = 0;
     for (; i < max; i++) { uint16_t ch = rd16(src + (uint64_t)i * 2); if (!ch) break; dst[i] = ch; }
@@ -242,8 +327,13 @@ static void swkbd_ShowKeyboard(Ctx *c) {
                 else copy_w(message, check_buf, 1000);
                 trace_printf("     nn::swkbd text check -> %d \"%ls\"\n", verdict, message);
                 if (mode != 0) break;                      /* a scripted answer that is refused counts as cancelled */
+#ifdef _WIN32
                 if (verdict == 2 && MessageBoxW(NULL, message, L"Software keyboard", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES) verdict = 0;
                 else if (verdict != 2) MessageBoxW(NULL, message, L"Software keyboard", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+#else
+                if (verdict == 2 && kbd_message(message, 1)) verdict = 0;
+                else if (verdict != 2) kbd_message(message, 0);
+#endif
                 if (verdict) { wcsncpy(initial, k.text, SWKBD_MAX_CHARS); initial[SWKBD_MAX_CHARS] = 0; continue; }
             }
         }

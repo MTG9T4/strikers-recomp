@@ -11,8 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <malloc.h>
-#include <windows.h>
+#endif
+#include "plat.h"
 #include "host_cpu.h"
 #include "hostrt.h"
 
