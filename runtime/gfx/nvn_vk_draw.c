@@ -110,7 +110,9 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     EXT(has_vids, "VK_EXT_vertex_input_dynamic_state", vids, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT)
     EXT(has_cbc, "VK_EXT_custom_border_color", cbc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT)
     EXT(has_pv, "VK_EXT_provoking_vertex", pv, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT)
+#ifndef __APPLE__
     EXT(has_iu8, "VK_EXT_index_type_uint8", iu8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT)
+#endif
     EXT(has_plr, "VK_EXT_primitive_topology_list_restart", plr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT)
     EXT(has_vad, "VK_EXT_vertex_attribute_divisor", vad, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT)
     EXT(has_dcc, "VK_EXT_depth_clip_control", dcc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT)
@@ -1047,6 +1049,9 @@ static void vtx_switches(void) {
     if (g_vtxgrow >= 0) return;
     g_vtxgrow = !(getenv("STRIKERS_VK_VTXGROW") && !atoi(getenv("STRIKERS_VK_VTXGROW")));
     g_vtxcheck = getenv("STRIKERS_VK_VTXCHECK") && atoi(getenv("STRIKERS_VK_VTXCHECK"));
+}
+static int primitive_restart(unsigned prim) {
+    return R.restart && (D.has_plr || prim == 3 || prim == 5 || prim == 6);
 }
 /* The largest index of [addr, addr + count) of index type t (0 8-bit, 1 16-bit, 2 32-bit), restart indices left out;
  * remembered for the generation (R.gen: guest memory may change between batches) unless a host write logged since the
@@ -3072,7 +3077,7 @@ static int draw_prepare(unsigned prim) {
         if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
         if (gs && g_gs_dbg_fs) { vkCmdSetDepthTestEnable(R.cmd, VK_FALSE); R.dyn_dirty = 1; g_dyn_inval = 1; }      /* STRIKERS_VK_GS_DEBUG=3 (gs_pipe_get) */
         vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]);
-        vkCmdSetPrimitiveRestartEnable(R.cmd, R.restart && (D.has_plr || prim == 3 || prim == 5 || prim == 6));
+        vkCmdSetPrimitiveRestartEnable(R.cmd, primitive_restart(prim));
         if (vkCmdSetVertexInputEXT) {   /* set again only when it differs from the last one set in this command buffer (R.vi_dirty: a new command buffer,
              * or a pipeline of our own set another one); the descriptions are memset, so memcmp compares them whole */
             static VkVertexInputBindingDescription2EXT lbd[17];
@@ -3603,15 +3608,32 @@ static void vk_draw_elements(unsigned prim, unsigned type, int count, uint64_t i
     unsigned t = type < 3 ? type : 1;
     if (count <= 0 || !indices) { R.frame_skipped++; nvn_front_count(1, 1); return; }
     if (prim == 7) { vk_draw_quads(0, (uint32_t)count, type, indices, base_vertex, base_inst, inst); return; }
-    if (t == 0 && !D.has_iu8) { nvn_vk_missing("8-bit indices on a GPU without VK_EXT_index_type_uint8"); return; }
     BufRef ib;
+    VkIndexType index_type = t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     if (g_cb_live && cb_overlap(indices, (uint64_t)count << t)) CB_SYNC(6);      /* index_max reads the indices from guest memory: compute results there first */
-    g_rp_kind = 3; buf_ref(indices, (uint64_t)count << t, (uint64_t)1 << t, &ib); g_rp_kind = 4;    /* before the draw is prepared: a ring wrap submits */
+    if (t == 0 && !D.has_iu8) {
+        /* MoltenVK 1.4.2 widens the entire bound range on each draw. With
+         * vkCmdBindIndexBuffer that can be hundreds of MiB of the stream ring.
+         * Widen just the indices used by this draw and preserve restart markers. */
+        uint64_t bytes = (uint64_t)count * sizeof(uint16_t);
+        ib.off = ring_raw(NULL, bytes);
+        ib.buf = R.ring;
+        const uint8_t *src = P(indices);
+        uint16_t *dst = (uint16_t *)((uint8_t *)R.ring_mem.map + ib.off);
+        int restart = primitive_restart(prim);
+        for (int i = 0; i < count; i++) dst[i] = restart && src[i] == UINT8_MAX ? UINT16_MAX : src[i];
+        g_rp_kind_bytes[3] += (LONG64)bytes;
+        index_type = VK_INDEX_TYPE_UINT16;
+    } else {
+        g_rp_kind = 3;
+        buf_ref(indices, (uint64_t)count << t, (uint64_t)1 << t, &ib);
+        g_rp_kind = 4;
+    }
     vtx_switches();
     {   int64_t mv = (int64_t)index_max(indices, count, t) + base_vertex;
         vtx_need(mv > 0 ? (uint64_t)mv : 0, inst ? (uint64_t)base_inst + inst - 1 : (uint64_t)base_inst, 1); }
     { LONG64 t0 = tk(); int ok = draw_prepare(prim); g_tm[8] += tk() - t0; if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); return; } }
-    vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, index_type);
     if (passshot_drawlog()) printf("nvn_vk_count:   elements: %d indices, base vertex %d, %u instances from %u\n", count, base_vertex, inst, base_inst);
     occ_draw();
     vkCmdDrawIndexed(R.cmd, (uint32_t)count, inst, 0, base_vertex, base_inst);
