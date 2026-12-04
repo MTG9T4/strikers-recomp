@@ -88,9 +88,18 @@ static void vkd_fail(const char *fmt, ...) {
 #ifndef VK_GPL_DEFAULT
 #define VK_GPL_DEFAULT 2                           /* on by default where the driver has the extension; -DVK_GPL_DEFAULT=0 or STRIKERS_VK_GPL=0 for the old path */
 #endif
-static int vk_gpl_default(void) {
+static const char *vk_gpl_default_off_reason(void) {
     /* Precompiling libraries for thousands of stages can exhaust memory on llvmpipe. */
-    return V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 : VK_GPL_DEFAULT;
+    if (V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) return "off by default for CPU Vulkan devices";
+#ifdef _WIN32
+    /* Radeon 780M / Z1 Extreme: driver 32.0.23044.19 faults before the first frame with stage libraries enabled. */
+    if (V.props.vendorID == 0x1002 && V.props.deviceID == 0x15bf && V.props.driverVersion == 0x00800184)
+        return "off by default for this AMD Windows device and driver (stage-library startup fault)";
+#endif
+    return NULL;
+}
+static int vk_gpl_default(void) {
+    return vk_gpl_default_off_reason() ? 0 : VK_GPL_DEFAULT;
 }
 static int vk_gpl_mode(void) {
     static int mode = -1;
@@ -155,12 +164,12 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
            D.ext_gpl ? "yes" : "NO", D.ext_so ? "yes" : "NO", D.has_eds3 ? "yes" : "NO", D.has_vids ? "yes" : "NO", D.has_gpl ? "YES" : "no");
     /* ONE line that says which path draws and why */
     {   const char *e = getenv("STRIKERS_VK_GPL");
-        int cpu_device = V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+        const char *default_off_reason = vk_gpl_default_off_reason();
         int overridden = e && *e;
         int m = vk_gpl_mode();
         printf("nvn_vk_path: %s: %s (STRIKERS_VK_GPL %s; default %d; STRIKERS_VK_GPL=0 is the switch back to whole pipelines)\n",
                D.has_gpl && m >= 2 ? "STAGE LIBRARIES + loading barrier (a draw links, nothing is compiled near a scene)" : D.has_gpl ? "PAIR LIBRARIES (STRIKERS_VK_GPL=1, a measurement mode)" : "WHOLE PIPELINES (made by the workers from the list of earlier runs; a first use can hold a frame)",
-               !m ? (overridden ? "turned off by STRIKERS_VK_GPL=0" : cpu_device ? "off by default for CPU Vulkan devices" : "off by default in this build") : D.has_gpl ? (overridden ? "asked for by STRIKERS_VK_GPL" : "the default: the driver has VK_EXT_graphics_pipeline_library, extended dynamic state 3 and dynamic vertex input") :
+               !m ? (overridden ? "turned off by STRIKERS_VK_GPL=0" : default_off_reason ? default_off_reason : "off by default in this build") : D.has_gpl ? (overridden ? "asked for by STRIKERS_VK_GPL" : "the default: the driver has VK_EXT_graphics_pipeline_library, extended dynamic state 3 and dynamic vertex input") :
                !D.ext_gpl ? "the driver has NO VK_EXT_graphics_pipeline_library: fallen back" : "the driver lacks extended dynamic state 3 or dynamic vertex input: fallen back", overridden ? e : "not set", vk_gpl_default());
     }
     if (!D.f13.dynamicRendering || !D.f13.synchronization2) vkd_fail("the device lacks dynamicRendering / synchronization2");
