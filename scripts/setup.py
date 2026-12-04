@@ -8,8 +8,8 @@ Adapted from smo-recomp's scripts/setup.py (GPL-3.0-or-later). The game is Mario
 (program 010019401051C000 with update v393216): the ExeFS of that update and the RomFS with it applied, extracted on
 your own console (installer/game_files.py checks them). No package, key or firmware is read. Nothing of the game is
 stored in the repository: every step derives its files into <repo>/build (ignored by git). Steps run in this order and are resumable: a step whose output
-exists is skipped (--redo <step> repeats it, --from <step> repeats it and everything after it); compile, tables and
-link always run, and only rebuild what changed.
+exists is skipped (--redo <step> repeats it, --from <step> repeats it and everything after it). The lifter, compiler,
+table generators and linker run incrementally so updates to the tools refresh the native build.
 
     deps       check Python packages, clang 9, SDL3, Vulkan headers, glslang
     dump       your folders -> build/dump/update/{exefs,romfs}                          (installer/game_files.py)
@@ -112,11 +112,11 @@ STEPS = [
      lambda a: [[PY, '-I', tool('extract', 'functions.py')]]),
     ('imports', 'dump/update/imports', lambda: exists('dump', 'update', 'imports', 'main_imports.tsv'),
      lambda a: [[PY, '-I', tool('extract', 'imports.py')]]),
-    ('lift', 'lift/main', lambda: exists('lift', 'main', 'table.c'),
+    ('lift', 'lift/main', None,
      lambda a: [[PY, '-I', tool('lifter', 'recomp.py'), 'full']]),
     ('compile', 'obj/main', None, lambda a: [[PY, '-I', tool('lifter', 'build_main.py'), str(a.jobs)]]),
     ('tables', 'gen', None, lambda a: [[PY, '-I', tool('lifter', 'gen_tables.py')]]),
-    ('sdk', 'gen/sdklift_gen.c', lambda: exists('gen', 'sdklift_report.txt'),
+    ('sdk', 'gen/sdklift_gen.c', None,
      lambda a: [[PY, '-I', tool('lifter', 'sdklift.py'), 'gen']]),
     ('link', 'bin/' + HOST_PRODUCT, None,
      lambda a: [[PY, '-I', tool(*HOST_LINKER)] + ([] if WINDOWS else ['--jobs', str(a.jobs)])]),
