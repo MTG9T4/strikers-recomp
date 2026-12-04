@@ -864,6 +864,9 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
                 bool readout=edit.overlay!=0;if(ImGui::Checkbox("Performance readout (F10 shows or hides it in game)",&readout)){edit.overlay=readout;InterlockedExchange(&perf_flip,0);}
                 const float scales[]={0.5f,0.75f,1,1.5f,2,0};int si=2;for(int i=0;i<6;i++)if(edit.scale==scales[i])si=i;
                 if(ImGui::Combo("Internal resolution (restart)",&si,"0.5x (960 x 540)\0 0.75x (1440 x 810)\0 1x (1920 x 1080)\0 1.5x (2880 x 1620)\0 2x (3840 x 2160)\0Match window at startup\0"))edit.scale=scales[si];
+                ImGui::Combo("Shader compilation (restart)", &edit.shader_skip,
+                             "Wait for shaders\0Skip draws until shaders are ready\0");
+                ImGui::SetItemTooltip("Skipping can reduce compilation pauses. Parts of the scene can briefly disappear.");
                 bool smaa=edit.antialias==1;if(ImGui::Checkbox("SMAA anti-aliasing (smooths jagged edges of the picture)",&smaa))edit.antialias=smaa?1:0;ui_item("check SMAA");
                 {   bool hdr=edit.hdr!=0;int avail=vk_hdr_available();
                     if(ImGui::Checkbox("HDR",&hdr))edit.hdr=hdr;ui_item("check HDR");
