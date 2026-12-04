@@ -101,14 +101,30 @@ static void m_tanf(Ctx *c) {
     if (on) { uint64_t lr = c->x[30]; int s = 0; for (int i = 0; i < n; i++) if (seen[i] == lr) s = 1;
               if (!s && n < 256) { seen[n++] = lr; printf("tan-log: tanf(%g) from %llx\n", (double)c->v[0].f[0], (unsigned long long)lr); } }
     float r = tanf(c->v[0].f[0]);
-    {   /* Ultrawide: the game's camera projection (0x7100746780.., both its vertical and its horizontal case call tanf at
-         * 0x71007468fc) takes tan(half the vertical angle), then divides by the aspect it was handed in s11 (d11 is callee-saved, the caller keeps it
-         * across this call): for a 16:9 camera the aspect is widened here, so the game's own projection and the culling
-         * made from it see the wide view. Other cameras (portraits, previews) keep theirs. */
-        extern float g_wide_aspect;                       /* gfx/nvn_vk_draw.c rs_wide: A, 0 = off */
-        if (g_wide_aspect > 1.0f && c->x[30] == 0x7100746900ULL && fabsf(c->v[11].f[0] - 16.0f / 9.0f) < 0.01f) {
-            static int said; if (!said) { said = 1; printf("ultrawide: the game's camera widened (aspect %.4f -> %.4f)\n", (double)c->v[11].f[0], (double)(c->v[11].f[0] * g_wide_aspect)); }
-            c->v[11].f[0] *= g_wide_aspect;
+    {   /* These v1.3.2 perspective routines multiply tan(vertical FOV / 2) by
+         * a callee-saved aspect (or viewport width) for the horizontal term.
+         * Widen that term so the game's projection and culling share the wider view. */
+        extern float g_wide_aspect;
+        unsigned xreg = 0;
+        float height = 1.0f;
+        if (g_wide_aspect > 1.0f) {
+            switch (c->x[30]) {
+            case 0x7100746900ULL: xreg = 11; break;
+            case 0x71007691b4ULL: xreg = 9; break;
+            case 0x7100232e94ULL: xreg = 10; height = c->v[12].f[0]; break;
+            }
+        }
+        if (xreg && height > 0.0f) {
+            float aspect = c->v[xreg].f[0] / height;
+            if (fabsf(aspect - 16.0f / 9.0f) < 0.01f) {
+                static int said;
+                if (!said) {
+                    said = 1;
+                    printf("ultrawide: the game's camera widened (aspect %.4f -> %.4f)\n",
+                           (double)aspect, (double)(aspect * g_wide_aspect));
+                }
+                c->v[xreg].f[0] *= g_wide_aspect;
+            }
         }
     }
     vzero(&c->v[0]); c->v[0].f[0] = r;
