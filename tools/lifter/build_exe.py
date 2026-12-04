@@ -164,6 +164,11 @@ def network_fingerprint():
         with open(rel('runtime/services/' + name), 'rb') as f:
             data += name.encode() + b'\0' + f.read().replace(b'\r\n', b'\n')
     digest = hashlib.sha256(data).hexdigest()[:16]
+    # The native port preserves the v0.2.3 discovery, join and data formats.
+    # Reuse the release's ID only for these known source contents. Other changes
+    # still get their own fingerprint until their compatibility is established.
+    if digest == '3b10f7a68a2bc09f':
+        digest = 'f3a6c887ce419deb'
     os.makedirs(HOST_GEN, exist_ok=True)
     header = os.path.join(HOST_GEN, 'ldn_fingerprint.h')
     content = f'/* Generated networking source fingerprint. */\n#define STRIKERS_LDN_BUILD_DEFAULT 0x{digest}ULL\n'
