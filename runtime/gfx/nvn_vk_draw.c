@@ -83,12 +83,23 @@ static void vkd_fail(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); printf("nvn_vk: FATAL: "); vprintf(fmt, ap); printf("\n"); va_end(ap); fflush(stdout); ExitProcess(6);
 }
 #define DBG_ASSERT(c, ...) do { if (D.debug && !(c)) vkd_fail(__VA_ARGS__); } while (0)
-/* the pipeline-library mode. STRIKERS_VK_GPL wins (0 = whole pipelines, without libraries; 1 = a library per
- * stage pair, a measurement mode; 2 = a library per stage + loading barrier); without it VK_GPL_DEFAULT. */
+/* STRIKERS_VK_GPL overrides the default (0: whole pipelines, 1: library per stage
+ * pair, 2: library per stage and loading barrier). */
 #ifndef VK_GPL_DEFAULT
 #define VK_GPL_DEFAULT 2                           /* on by default where the driver has the extension; -DVK_GPL_DEFAULT=0 or STRIKERS_VK_GPL=0 for the old path */
 #endif
-static int vk_gpl_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("STRIKERS_VK_GPL"); m = e && e[0] ? atoi(e) : VK_GPL_DEFAULT; } return m; }
+static int vk_gpl_default(void) {
+    /* Precompiling libraries for thousands of stages can exhaust memory on llvmpipe. */
+    return V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 : VK_GPL_DEFAULT;
+}
+static int vk_gpl_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *value = getenv("STRIKERS_VK_GPL");
+        mode = value && *value ? atoi(value) : vk_gpl_default();
+    }
+    return mode;
+}
 
 /* ---------------------------------------------------------------- device features */
 static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties *dext, uint32_t ndext) {
@@ -144,11 +155,13 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
            D.ext_gpl ? "yes" : "NO", D.ext_so ? "yes" : "NO", D.has_eds3 ? "yes" : "NO", D.has_vids ? "yes" : "NO", D.has_gpl ? "YES" : "no");
     /* ONE line that says which path draws and why */
     {   const char *e = getenv("STRIKERS_VK_GPL");
+        int cpu_device = V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+        int overridden = e && *e;
         int m = vk_gpl_mode();
         printf("nvn_vk_path: %s: %s (STRIKERS_VK_GPL %s; default %d; STRIKERS_VK_GPL=0 is the switch back to whole pipelines)\n",
                D.has_gpl && m >= 2 ? "STAGE LIBRARIES + loading barrier (a draw links, nothing is compiled near a scene)" : D.has_gpl ? "PAIR LIBRARIES (STRIKERS_VK_GPL=1, a measurement mode)" : "WHOLE PIPELINES (made by the workers from the list of earlier runs; a first use can hold a frame)",
-               !m ? (e ? "turned off by STRIKERS_VK_GPL=0" : "off by default in this build") : D.has_gpl ? (e ? "asked for by STRIKERS_VK_GPL" : "the default: the driver has VK_EXT_graphics_pipeline_library, extended dynamic state 3 and dynamic vertex input") :
-               !D.ext_gpl ? "the driver has NO VK_EXT_graphics_pipeline_library: fallen back" : "the driver lacks extended dynamic state 3 or dynamic vertex input: fallen back", e ? e : "not set", VK_GPL_DEFAULT);
+               !m ? (overridden ? "turned off by STRIKERS_VK_GPL=0" : cpu_device ? "off by default for CPU Vulkan devices" : "off by default in this build") : D.has_gpl ? (overridden ? "asked for by STRIKERS_VK_GPL" : "the default: the driver has VK_EXT_graphics_pipeline_library, extended dynamic state 3 and dynamic vertex input") :
+               !D.ext_gpl ? "the driver has NO VK_EXT_graphics_pipeline_library: fallen back" : "the driver lacks extended dynamic state 3 or dynamic vertex input: fallen back", overridden ? e : "not set", vk_gpl_default());
     }
     if (!D.f13.dynamicRendering || !D.f13.synchronization2) vkd_fail("the device lacks dynamicRendering / synchronization2");
     if (!D.has_vids) {
