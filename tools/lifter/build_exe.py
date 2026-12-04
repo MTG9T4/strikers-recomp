@@ -196,11 +196,12 @@ def embed_fsr_sources():
 def build_shader_dll(env):
     dll = os.path.join(BIN, PRODUCTS['shader_compiler'])
     src = rel(MANIFEST['shader_dll_sources'][0])
-    if newer(dll, [src]):
+    core = os.path.join(T.RUNTIME, 'core')
+    if newer(dll, [src, os.path.join(core, 'plat.h')]):
         cl = os.path.join(env['VCToolsInstallDir'], 'bin', 'Hostx64', 'x64', 'cl.exe')
         libdir = os.path.join(DEPS, 'glslang', 'lib')
         code, out = run([cl, '/nologo', '/LD', '/MD', '/O2', '/EHsc', '/std:c++17', '/I' + os.path.join(DEPS, 'glslang', 'include'),
-                         src, '/Fo' + os.path.join(BIN, 'strikers_glslang.obj'), '/Fe' + dll, '/link']
+                         '/I' + core, src, '/Fo' + os.path.join(BIN, 'strikers_glslang.obj'), '/Fe' + dll, '/link']
                         + [os.path.join(libdir, l) for l in MANIFEST['shader_libraries']], env)
         if code:
             print(out[-4000:])
