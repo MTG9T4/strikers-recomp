@@ -92,12 +92,12 @@ def check_deps(a):
 
 def dump_commands(a):
     if a.exefs and a.romfs:
-        return [[PY, '-I', os.path.join(REPO, 'installer', 'game_files.py'), 'copy', a.exefs, a.romfs, T.DUMP]]
+        return [[PY, '-IB', os.path.join(REPO, 'installer', 'game_files.py'), 'copy', a.exefs, a.romfs, T.DUMP]]
     raise SystemExit('this step reads the game files you extracted: give --exefs <ExeFS folder> --romfs <RomFS folder>')
 
 
 def identify_commands(a):
-    command = [PY, '-I', os.path.join(REPO, 'scripts', 'identify.py')]
+    command = [PY, '-IB', os.path.join(REPO, 'scripts', 'identify.py')]
     return [command]
 
 
@@ -109,19 +109,19 @@ STEPS = [
     ('identify', 'dump/update/elf, identity.json', lambda: os.path.exists(T.elf('main')) and exists('dump', 'update', 'identity.json'),
      identify_commands),
     ('functions', 'functions', lambda: exists('functions', 'main_functions.tsv'),
-     lambda a: [[PY, '-I', tool('extract', 'functions.py')]]),
+     lambda a: [[PY, '-IB', tool('extract', 'functions.py')]]),
     ('imports', 'dump/update/imports', lambda: exists('dump', 'update', 'imports', 'main_imports.tsv'),
-     lambda a: [[PY, '-I', tool('extract', 'imports.py')]]),
+     lambda a: [[PY, '-IB', tool('extract', 'imports.py')]]),
     ('lift', 'lift/main', None,
-     lambda a: [[PY, '-I', tool('lifter', 'recomp.py'), 'full']]),
-    ('compile', 'obj/main', None, lambda a: [[PY, '-I', tool('lifter', 'build_main.py'), str(a.jobs)]]),
-    ('tables', 'gen', None, lambda a: [[PY, '-I', tool('lifter', 'gen_tables.py')]]),
+     lambda a: [[PY, '-IB', tool('lifter', 'recomp.py'), 'full']]),
+    ('compile', 'obj/main', None, lambda a: [[PY, '-IB', tool('lifter', 'build_main.py'), str(a.jobs)]]),
+    ('tables', 'gen', None, lambda a: [[PY, '-IB', tool('lifter', 'gen_tables.py')]]),
     ('sdk', 'gen/sdklift_gen.c', None,
-     lambda a: [[PY, '-I', tool('lifter', 'sdklift.py'), 'gen']]),
+     lambda a: [[PY, '-IB', tool('lifter', 'sdklift.py'), 'gen']]),
     ('link', 'bin/' + HOST_PRODUCT, None,
-     lambda a: [[PY, '-I', tool(*HOST_LINKER)] + ([] if WINDOWS else ['--jobs', str(a.jobs)])]),
+     lambda a: [[PY, '-IB', tool(*HOST_LINKER)] + ([] if WINDOWS else ['--jobs', str(a.jobs)])]),
     ('check', 'difftest + linkcheck', None,
-     lambda a: [[PY, '-I', tool('lifter', 'difftest.py'), 'all'], [PY, '-I', tool('lifter', 'linkcheck.py')]]),
+     lambda a: [[PY, '-IB', tool('lifter', 'difftest.py'), 'all'], [PY, '-IB', tool('lifter', 'linkcheck.py')]]),
 ]
 NAMES = [s[0] for s in STEPS]
 

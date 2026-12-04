@@ -13,7 +13,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROGRAM_ID = 0x010019401051C000
 UPDATE_ID = 0x010019401051C800
 UPDATE_VERSION = 393216                                 # the update package version this project builds against
-BUILD = os.path.join(REPO, 'build')
+BUILD = os.path.abspath(os.environ.get('STRIKERS_BUILD_DIR') or os.path.join(REPO, 'build'))
 DUMP = os.path.join(BUILD, 'dump', 'update')
 RUNTIME = os.path.join(REPO, 'runtime')
 # the host runtime's subsystem folders (runtime/<folder>); every one is an include directory of the runtime's code

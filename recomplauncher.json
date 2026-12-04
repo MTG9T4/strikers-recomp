@@ -1,0 +1,33 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "MTG9T4/strikers-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "The ExeFS folder from update 1.3.2",
+      "formats": [{ "type": "folder" }],
+      "contains": ["main", "main.npdm", "rtld", "sdk", "subsdk0"]
+    },
+    {
+      "id": "romfs",
+      "role": "other",
+      "label": "The game’s RomFS folder with update 1.3.2 applied",
+      "formats": [{ "type": "folder" }]
+    }
+  ],
+  "start": { "program": ["Strikers Recomp.app", "strikers-recomp"] },
+  "prepare": {
+    "program": ["Strikers Recomp.app", "strikers-recomp"],
+    "args": ["--prepare", "--exefs={input:game}", "--romfs={input:romfs}"],
+    "label": "Build Strikers Recomp from your game files",
+    "keeps_copy": true,
+    "done": ["{data}/build-ready.json"]
+  },
+  "saves": ["{data}/userdata/save"],
+  "folders": {
+    "game": [{ "path": "{data}/build" }],
+    "logs": [{ "path": "{data}/userdata" }]
+  }
+}
