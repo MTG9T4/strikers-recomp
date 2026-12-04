@@ -3993,7 +3993,14 @@ static void vk_submit(void *arg) {
     g_batch_no++;
     if (g_scan_on) {                               /* what this batch will need goes to the workers before it is replayed */
         if (mt_on()) scan_async_start(j->handles, j->count);      /* STRIKERS_VK_MT=1: beside the replay, on its own thread */
-        else { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }
+        else {
+            LONG64 ts = tk();
+            Scan s;
+            scan_begin(&s);
+            for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s);
+            scan_publish(&s);
+            g_tm[9] += tk() - ts;
+        }
     }
     for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
     scan_async_wait();

@@ -1844,8 +1844,17 @@ static void prewarm_start(void) {
  * combination not met before whose stages or pipeline do not exist goes to the FRONT of the worker queue; the replay that
  * follows then finds them made, waits for the one being made, or makes a queued one itself: the work of a frame that needs
  * many new pipelines at once (the first frame of a new scene) is spread over all cores instead of done one by one at the draws.
- * Not followed: integer texture formats (taken as bound now) and, without extended dynamic state 3, anything. */
-typedef struct { Prog *prog[2], *gprog /* a geometry stage is bound (its draws are not followed: gs_pipe_get) */; int ncol, nattr, sig_ok, attr_new; TargetRef col[8], depth; uint32_t vattr[32], ints, sints, sig_tag; uint8_t logic; PKey sig; } Scan;
+ * Requires extended dynamic state 3. Geometry draws use their own pipeline path. */
+typedef struct {
+    Prog *prog[2], *gprog;  /* Geometry draws use gs_pipe_get. */
+    int ncol, nattr, sig_ok, attr_new;
+    TargetRef col[8], depth;
+    uint32_t vattr[32], ints, sints, sig_tag;
+    uint8_t logic;
+    PKey sig;
+    Job *first, *last;
+    LONG64 jobs, pipes;
+} Scan;
 static uint64_t g_scan_seen[8192];
 static void scan_sig(Scan *s) {
     memset(&s->sig, 0, sizeof s->sig);
@@ -1878,7 +1887,27 @@ static void scan_begin(Scan *s) {
     g_scan_ti[0] = (uint32_t)R.tex_int[0]; g_scan_ti[1] = (uint32_t)R.tex_int[1]; g_scan_tsi[0] = (uint32_t)R.tex_sint[0]; g_scan_tsi[1] = (uint32_t)R.tex_sint[1]; g_scan_tpool = R.tpool;
     s->prog[0] = R.prog[0]; s->prog[1] = R.prog[1]; s->gprog = R.prog[2]; s->ncol = R.ncol; memcpy(s->col, R.col, sizeof s->col); s->depth = R.depth;
     s->nattr = R.nattr; memcpy(s->vattr, R.vattr, sizeof s->vattr); s->attr_new = 1; s->logic = R.logic;
+    s->first = s->last = NULL;
+    s->jobs = s->pipes = 0;
     scan_sig(s);
+}
+static void scan_queue(Scan *s, Job *j) {
+    if (s->last) s->last->next = j;
+    else s->first = j;
+    s->last = j;
+}
+static void scan_publish(Scan *s) {
+    if (!s->first) return;
+    EnterCriticalSection(&g_sh_lock);
+    /* Keep the batch ahead of speculative work and compile its first draws first. */
+    s->last->next = g_jq_head;
+    g_jq_head = s->first;
+    if (!g_jq_tail) g_jq_tail = s->last;
+    g_jq_queued += s->jobs + s->pipes;
+    g_scan_jobs += s->jobs;
+    g_scan_pipes += s->pipes;
+    WakeAllConditionVariable(&g_jq_cv);
+    LeaveCriticalSection(&g_sh_lock);
 }
 static void scan_draw(Scan *s, unsigned prim) {
     static const uint8_t tclass[7] = {0, 1, 1, 1, 2, 2, 2};
@@ -1893,8 +1922,15 @@ static void scan_draw(Scan *s, unsigned prim) {
             if (nf == 0x6A) { s->ints |= 1u << i; s->sints |= 1u << i; }
         }
     }
-    uint64_t w[6] = {(uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44), p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0, s->sig_tag, tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16,
-                     (uint64_t)s->ints << 32 | s->sints, ((uint64_t)g_scan_ti[0] << 32 | g_scan_ti[1]) ^ ((uint64_t)g_scan_tsi[0] << 48 | (uint64_t)g_scan_tsi[1] << 16)};
+    uint64_t w[] = {
+        (uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44),
+        p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0,
+        s->sig_tag,
+        tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16,
+        (uint64_t)s->ints << 32 | s->sints,
+        (uint64_t)g_scan_ti[0] << 32 | g_scan_ti[1],
+        (uint64_t)g_scan_tsi[0] << 32 | g_scan_tsi[1],
+    };
     uint64_t tag = hmix(0xcbf29ce484222325ULL, w, sizeof w) | 1;
     unsigned slot = (unsigned)(tag >> 20) & 8191;
     if (g_scan_seen[slot] == tag) return;
@@ -1911,11 +1947,11 @@ static void scan_draw(Scan *s, unsigned prim) {
         uint64_t h = pkey_hash(&k);
         EnterCriticalSection(&g_sh_lock);
         Pipe *pf = pipe_find(&k, h);
-        if (!pf || pf->state == 0) {               /* not there, or waiting in the background queue: to the front */
+        if (!pf || pf->state == 0) {               /* Build a missing pipeline or prioritise a queued prediction. */
             Job *j = calloc(1, sizeof *j);
             j->kind = 1; j->pipe = pf ? pf : pipe_new(&k, vs, fs, h, 0);
-            job_push_front(j);
-            g_scan_pipes++;
+            scan_queue(s, j);
+            s->pipes++;
         }
         LeaveCriticalSection(&g_sh_lock);
         return;
@@ -1928,10 +1964,8 @@ static void scan_draw(Scan *s, unsigned prim) {
     j->kind = s->sig_ok ? 2 : 8; j->k = k; memcpy(j->key0, key0, 16); memcpy(j->key1, key1, 16);      /* 8: a target not made yet, the pass formats are unknown: the stages and their libraries only */
     job_copy_src(j, &d, 0, &a);
     if (has_f) job_copy_src(j, &d, 1, &b);
-    EnterCriticalSection(&g_sh_lock);
-    job_push_front(j);
-    g_scan_jobs++;
-    LeaveCriticalSection(&g_sh_lock);
+    scan_queue(s, j);
+    s->jobs++;
 }
 static void scan_list(uint64_t handle, int depth, Scan *s) {
     size_t len = 0;
@@ -1978,6 +2012,7 @@ static DWORD WINAPI scan_thread(void *arg) {
         WaitForSingleObject(SA.go, INFINITE);
         LONG64 ts = tk();
         for (int i = 0; i < SA.count; i++) scan_list(SA.handles[i], 0, &SA.s);
+        scan_publish(&SA.s);
         g_tm[9] += tk() - ts;
         SetEvent(SA.done);
     }
