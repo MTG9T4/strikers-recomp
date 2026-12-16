@@ -901,6 +901,18 @@ static void gs_fault_note(const Pipe *p) {
     if (fp) { fprintf(fp, "The graphics driver faulted making a pipeline with a geometry stage: %s, driver 0x%08x. Delete this file to try again.\n", V.props.deviceName, V.props.driverVersion); fclose(fp); }
     fflush(stdout);
 }
+/* Each whole pipeline logged before the driver makes it: on AMD's last Windows driver for Polaris (RX 460-590, driver
+ * 0x00800117), whose compiler overflowed its thread's stack at the first pipelines (0.2.3 reports), or with
+ * STRIKERS_VK_LOG_PIPES=1. A few hundred lines at start-up. */
+static int pipe_log_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("STRIKERS_VK_LOG_PIPES");
+        on = e ? atoi(e) != 0 : V.props.vendorID == 0x1002 && V.props.driverVersion == 0x00800117u;
+        if (on) printf("nvn_vk: every whole pipeline is logged before the driver makes it (%s)\n", e ? "STRIKERS_VK_LOG_PIPES" : "AMD's Polaris driver 0x00800117");
+    }
+    return on;
+}
 static double pipe_build(Pipe *p) {
     const PKey *k = &p->k;
     VStage *vs = p->vs, *fs = p->fs;
@@ -1040,6 +1052,8 @@ static double pipe_build(Pipe *p) {
     }
 #endif
     int faulted = 0;
+    if (pipe_log_on())                              /* the last such line before a crash names the stages the driver was compiling */
+        printf("nvn_vk: making a whole pipeline: vertex stage %u, fragment stage %u, geometry stage %u (thread %lu)\n", k->vs, k->fs, p->gs ? p->gs->id : 0, GetCurrentThreadId());
     VkResult r = p->gs ? gs_create_guarded(&gi, &p->p, &faulted) : vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &p->p);
     if (faulted) {                                 /* the driver faulted (gs_create_guarded): no pipeline, its draws are left out */
         stage_mod_put(vs); stage_mod_put(p->gs); if (fs) stage_mod_put(fs);
@@ -1835,7 +1849,7 @@ static void prewarm_start(void) {
     g_pw_gate = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_pw_left = g_pw_nthread;
     g_pw_t0 = tk();
-    for (int i = 0; i < g_pw_nthread; i++) g_pw_thread[i] = CreateThread(NULL, 0, pw_main, NULL, 0, NULL);
+    for (int i = 0; i < g_pw_nthread; i++) g_pw_thread[i] = CreateThread(NULL, DRIVER_THREAD_STACK, pw_main, NULL, DRIVER_THREAD_FLAGS, NULL);
     g_handover_on = !(getenv("STRIKERS_VK_HANDOVER") && !atoi(getenv("STRIKERS_VK_HANDOVER")));
     printf("nvn_vk: %d pipelines listed in ../cache/vk/pipes.bin; %d worker threads; programs are handed to them when the game sets their shaders: %s; key prediction: %s\n", g_pw_n, g_pw_nthread,
            g_handover_on ? "yes" : "no (STRIKERS_VK_HANDOVER=0)", g_predict ? "blind (STRIKERS_VK_PREDICT=1)" : g_scan_on ? "look-ahead of every batch" : D.has_eds3 ? "none (STRIKERS_VK_LOOKAHEAD=0)" : "none (blend state is part of the key on this GPU)");

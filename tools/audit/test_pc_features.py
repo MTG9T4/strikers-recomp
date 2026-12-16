@@ -55,6 +55,22 @@ def main():
         actual=hashlib.sha256((ROOT/file['file']).read_bytes()).hexdigest()
         assert actual==file['sha256'],file['file']
     print('Pinned AMD FSR1 shader/license hashes: PASS')
+    # ImGui nav toggle (0.2.3 crash reports): a pad menu-button tap then a keyboard key must not assert with the overlay's
+    # fix; without it the same steps must still assert, so the test keeps reaching the ImGui code it guards.
+    imgui=[str(ROOT/'deps/imgui'/f) for f in ('imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp')]
+    r=subprocess.run([str(cl),'/nologo','/MD','/O1','/EHsc','/std:c++17','/I'+str(ROOT/'deps/imgui'),
+                      str(ROOT/'tools/audit/imgui_nav_toggle.cpp'),*imgui,'/Fe'+str(out/'imgui_nav_toggle.exe')],
+                     cwd=out,env=env,capture_output=True,text=True)
+    if r.returncode:print(r.stdout+r.stderr);return r.returncode
+    fixed=subprocess.run([str(out/'imgui_nav_toggle.exe'),'1'],cwd=out,capture_output=True,text=True)
+    unfixed=subprocess.run([str(out/'imgui_nav_toggle.exe'),'0'],cwd=out,capture_output=True,text=True)
+    print(fixed.stdout.strip())
+    if fixed.returncode or 'IsNamedKey' not in unfixed.stderr:
+        print('ImGui nav toggle: FAIL',fixed.returncode,fixed.stderr.strip()[:300],'| without the fix:',unfixed.returncode,unfixed.stderr.strip()[:300])
+        return 1
+    if 'GImGui->NavWindowingToggleKey=ImGuiKey_LeftAlt;' not in (ROOT/'runtime/gfx/pc_overlay.cpp').read_text(encoding='utf-8'):
+        print('ImGui nav toggle: FAIL: pc_overlay.cpp no longer sets the toggle key');return 1
+    print('ImGui nav toggle, pad then keyboard: PASS (without the fix it still asserts)')
     return 0
 
 if __name__=='__main__':raise SystemExit(main())

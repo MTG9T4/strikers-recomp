@@ -17,6 +17,18 @@
 #endif
 #include "mx_translate.h"
 
+/* Stack of the threads that ask the Vulkan driver to compile pipelines (the render thread, the pipeline workers).
+ * AMD's last Windows driver for Polaris (RX 460-590, driver 0x00800117) recurses deep enough over the game's shaders to
+ * overflow a 1 MB stack, and once 16 MB (27 crash reports on 0.2.3, at the first pipelines: stack overflow or a guard
+ * page in amdvlk64.dll). On Windows a reserved stack costs address space only, so these threads reserve 256 MB. */
+#ifdef _WIN32
+#define DRIVER_THREAD_STACK ((SIZE_T)256 << 20)
+#define DRIVER_THREAD_FLAGS STACK_SIZE_PARAM_IS_A_RESERVATION
+#else
+#define DRIVER_THREAD_STACK ((SIZE_T)16 << 20)
+#define DRIVER_THREAD_FLAGS 0
+#endif
+
 typedef struct { uint16_t internal, format, type; uint8_t bpb, bw, bh, kind; } Fmt;   /* kind: 0 colour, 1 depth, 2 stencil, 3 depth+stencil, 4 compressed */
 
 /* Small state objects and builders keep their contents in the guest's own memory (the game copies them

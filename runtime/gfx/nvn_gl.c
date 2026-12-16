@@ -4139,7 +4139,7 @@ void nvn_gl_start(void *hwnd) {
     InitializeCriticalSection(&g_dead_lock);
     g_job_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     g_ready_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-    CreateThread(NULL, 16 << 20, render_thread, NULL, 0, NULL);
+    CreateThread(NULL, DRIVER_THREAD_STACK, render_thread, NULL, DRIVER_THREAD_FLAGS, NULL);   /* nvn_front.h */
     WaitForSingleObject(g_ready_event, INFINITE);
 }
 
@@ -5095,6 +5095,17 @@ static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> 
     SyncJob j = {o, 0, A1, 3};
     if (g_tl_on) nvn_tl(TL_SYNC_CALL, o == g_window_sync);
     if (o) gl_run(g_rb->sync_wait, &j);
+    /* A wait of a second or more is the game's check that the GPU still answers: on TIMEOUT_EXPIRED it stops itself
+     * (an undefined instruction after nvnSyncWait, worker core 1, frame 7 of a 0.2.3 report on an RX 9060 XT). Here the
+     * GPU work behind the fence can be slower than on the console (textures decoded and uploaded, pipelines made at a draw),
+     * so such a wait goes on for up to 30 s more before the timeout is passed on. */
+    if (o && j.result == 2 && A1 >= 1000000000ull && A1 != ~0ull) {
+        static volatile LONG said;
+        if (InterlockedIncrement(&said) <= 8) printf("nvn_sync: a %.1f s wait timed out (called from %llx); waiting up to 30 s more\n", A1 / 1e9, (unsigned long long)c->x[30]);
+        j.timeout = 30000000000ull; j.result = 3;
+        gl_run(g_rb->sync_wait, &j);
+        if (said <= 8) printf("nvn_sync: the longer wait: result %d\n", j.result);
+    }
     /* Pacing reports whether it slept, not whether a fence succeeded. An already
      * passed refresh is normal. Never turn a backend error into a successful wait. */
     if (o && o == g_window_sync && A1 && (j.result == 0 || j.result == 1)) display_wait_refresh();

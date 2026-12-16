@@ -22,6 +22,7 @@
 #include "../services/relay_transport.h"
 #include "../fs/save_import.h"
 #include "imgui.h"
+#include "imgui_internal.h"   /* GImGui->NavWindowingToggleKey (pc_ui_draw) */
 #ifdef _WIN32
 #include "backends/imgui_impl_win32.cpp"
 #endif
@@ -545,6 +546,11 @@ extern "C" void pc_ui_draw(void *instance,void *gpu,void *device,unsigned family
         host_loader=loader;ui_instance=(VkInstance)instance;ui_device=(VkDevice)device;
         ImGui::CreateContext();ImGuiIO &io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
         io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_NavEnableGamepad;
+        /* ImGui 1.91.9b: a tap of the pad's menu button (left face button, ImGuiKey_NavGamepadMenu) leaves the nav layer toggle
+         * on with no toggle key; the next keyboard key then asks IsKeyReleased(ImGuiKey_None) and its assertion ends the game
+         * (23 crash reports on 0.2.3, in the F1 menu and Settings). Any named key here keeps that check valid; Alt is the one
+         * ImGui itself sets. Test: tools/audit/imgui_nav_toggle.cpp. */
+        GImGui->NavWindowingToggleKey=ImGuiKey_LeftAlt;
         ui_dpi=window_scale();
         RECT client={0,0,0,0};GetClientRect((HWND)display_hwnd(),&client);load_fonts(io,(float)(client.bottom>0?client.bottom:height));
         ImGui::StyleColorsDark();
