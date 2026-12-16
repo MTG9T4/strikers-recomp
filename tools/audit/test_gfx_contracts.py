@@ -24,7 +24,7 @@ def main():
         shutil.copy2(bindir / 'clang_rt.asan_dynamic-x86_64.dll', tmp)
         cmd = [str(bindir / 'cl.exe'), '/nologo', '/MD', '/Od', '/Zi', '/fsanitize=address',
                '/std:c11', '/D_CRT_SECURE_NO_WARNINGS', '/DWIN32_LEAN_AND_MEAN',
-               '/I' + str(ROOT / 'runtime/gfx'),
+               '/I' + str(ROOT / 'runtime/gfx'), '/I' + str(ROOT / 'runtime/core'),
                str(ROOT / 'tools/audit/job08_gfx_contracts.c'), str(ROOT / 'runtime/gfx/mx_translate.c'),
                '/Fe' + str(tmp / 'gfx_contracts.exe'), '/link', '/INCREMENTAL:NO']
         r = subprocess.run(cmd, env=env, cwd=tmp, capture_output=True, text=True)

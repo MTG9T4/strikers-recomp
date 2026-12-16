@@ -416,10 +416,18 @@ int main(int argc, char **argv) {
     HANDLE t = CreateThread(NULL, (SIZE_T)1 << 30, guest_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     { extern void *g_guest_main_handle; g_guest_main_handle = t; }   /* pc_overlay.cpp: the performance readout's "game" time */
     if (getenv("STRIKERS_PROF")) { g_prof_target = t; CloseHandle(CreateThread(NULL, 0, profiler, NULL, 0, NULL)); }
-    DWORD wr = WaitForSingleObject(t, seconds > 0 ? (DWORD)seconds * 1000 : INFINITE);
+#ifdef PLAT_POSIX
+    /* macOS and Linux: this thread (the process's main thread) made the SDL window in display_init and has to run its events
+     * while it waits for the game, or the window never answers (issue #8: "Not Responding", no input, close or F11). */
+    DWORD display_wait_main(HANDLE t, DWORD ms);   /* display_sdl.inc */
+#define BOOT_WAIT_GAME display_wait_main
+#else
+#define BOOT_WAIT_GAME WaitForSingleObject         /* Windows: display.c runs the window on a thread of its own */
+#endif
+    DWORD wr = BOOT_WAIT_GAME(t, seconds > 0 ? (DWORD)seconds * 1000 : INFINITE);
 
     {   unsigned nvn_gl_held_ms(void);                   /* nvn_gl.c: time the presents were held for shader preparation is not run time */
-        for (unsigned done = 0, h; wr == WAIT_TIMEOUT && (h = nvn_gl_held_ms()) > done + 50; done = h) wr = WaitForSingleObject(t, h - done);
+        for (unsigned done = 0, h; wr == WAIT_TIMEOUT && (h = nvn_gl_held_ms()) > done + 50; done = h) wr = BOOT_WAIT_GAME(t, h - done);
     }
     if (wr == WAIT_TIMEOUT) {
         printf("\nstill running after %d s with %d guest thread(s) started: stopping here.\n", seconds, guest_thread_count());

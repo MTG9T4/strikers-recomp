@@ -44,7 +44,7 @@ def main():
     print('Default host manifest and clean FSR embedding: PASS')
     out=args.out.resolve();assert out.is_relative_to(ROOT/'build/run');out.mkdir(parents=True,exist_ok=True)
     env=msvc_environment();cl=Path(env['VCToolsInstallDir'])/'bin/Hostx64/x64/cl.exe'
-    args=[str(cl),'/nologo','/MD','/Od','/std:c11','/D_CRT_SECURE_NO_WARNINGS','/DWIN32_LEAN_AND_MEAN','/I'+str(ROOT/'runtime/gfx'),str(ROOT/'tools/audit/pc_features_probe.c'),'/Fo'+str(out/'probe.obj'),'/Fe'+str(out/'probe.exe'),'/link','user32.lib']
+    args=[str(cl),'/nologo','/MD','/Od','/std:c11','/D_CRT_SECURE_NO_WARNINGS','/DWIN32_LEAN_AND_MEAN','/I'+str(ROOT/'runtime/gfx'),'/I'+str(ROOT/'runtime/core'),str(ROOT/'tools/audit/pc_features_probe.c'),'/Fo'+str(out/'probe.obj'),'/Fe'+str(out/'probe.exe'),'/link','user32.lib']
     r=subprocess.run(args,cwd=out,env=env,capture_output=True,text=True);log=r.stdout+r.stderr
     if not r.returncode:
         r=subprocess.run([str(out/'probe.exe'),(out/'strikers.ini').as_posix()],cwd=out,env=env,capture_output=True,text=True);log+=r.stdout+r.stderr
