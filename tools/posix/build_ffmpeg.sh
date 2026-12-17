@@ -26,20 +26,34 @@ SRC=$DEPS/src
 NJ=${STRIKERS_BUILD_JOBS:-$NJ}
 mkdir -p "$PREFIX" "$WORK" "$SRC"
 TGZ=$SRC/ffmpeg-$VER.tar.gz
+# FFmpeg's configure refuses a source path with a space ("Out of tree builds are impossible with whitespace in source
+# path") and its makefiles break on one in the prefix. RecompLauncher's default folder, "Recomp Library", has one. Then
+# the unpacking, build and install happen in a fresh temporary folder, and the installed headers and static libraries
+# are copied into the real prefix afterwards (build.py reads them from there by path, not through the .pc files).
+INSTALL=$PREFIX
+case "$SRC$WORK$PREFIX" in *[[:space:]]*)
+    [ "${SHARED:-0}" = 1 ] && { echo "build_ffmpeg.sh: SHARED=1 needs a folder path with no spaces (shared libraries record their install path)" >&2; exit 1; }
+    TMP=$(mktemp -d "${TMPDIR:-/tmp}/strikers-ffmpeg.XXXXXX")
+    case "$TMP" in *[[:space:]]*) echo "build_ffmpeg.sh: the folder has a space in its path, and so does the temporary folder $TMP: set TMPDIR to a folder without spaces" >&2; rm -rf "$TMP"; exit 1;; esac
+    trap 'rm -rf "$TMP"' EXIT
+    echo "build_ffmpeg.sh: the folder path has a space; building FFmpeg in $TMP"
+    SRCX=$TMP/src WORK=$TMP/build INSTALL=$TMP/prefix
+    mkdir -p "$SRCX" "$WORK" "$INSTALL";;
+*) SRCX=$SRC;; esac
 if [ ! -f "$TGZ" ]; then
     curl -fL --retry 3 "https://ffmpeg.org/releases/ffmpeg-$VER.tar.gz" -o "$TGZ.part"
     mv "$TGZ.part" "$TGZ"
 fi
 if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$TGZ" | cut -d' ' -f1); else GOT=$(shasum -a 256 "$TGZ" | cut -d' ' -f1); fi
 [ "$GOT" = "$SHA" ] || { echo "ffmpeg-$VER.tar.gz: SHA-256 $GOT, expected $SHA (deleted; run again)" >&2; rm -f "$TGZ"; exit 1; }
-rm -rf "$SRC/ffmpeg-$VER" && tar -xzf "$TGZ" -C "$SRC"
+rm -rf "$SRCX/ffmpeg-$VER" && tar -xzf "$TGZ" -C "$SRCX"
 
 LINK="--enable-static --disable-shared"
 [ "${SHARED:-0}" = 1 ] && LINK="--disable-static --enable-shared"
 ASM=""
 case $(uname -m) in x86_64|amd64|i?86) command -v nasm >/dev/null 2>&1 || ASM="--disable-x86asm";; esac
 # shellcheck disable=SC2086
-cd "$WORK" && "$SRC/ffmpeg-$VER/configure" --prefix="$PREFIX" --cc="$CC" $LINK $ASM --enable-pic \
+cd "$WORK" && "$SRCX/ffmpeg-$VER/configure" --prefix="$INSTALL" --cc="$CC" $LINK $ASM --enable-pic \
     --disable-gpl --disable-nonfree --disable-autodetect --disable-programs --disable-doc --disable-network \
     --disable-avdevice --disable-avfilter --disable-everything \
     --enable-avformat --enable-avcodec --enable-swscale --enable-swresample --enable-avutil \
@@ -50,4 +64,12 @@ cd "$WORK" && "$SRC/ffmpeg-$VER/configure" --prefix="$PREFIX" --cc="$CC" $LINK $
 make -j"$NJ"
 make install
 grep -q "^#define CONFIG_GPL 0" config.h && grep -q "^#define CONFIG_NONFREE 0" config.h || { echo "FFmpeg was configured with GPL or nonfree parts" >&2; exit 1; }
+if [ "$INSTALL" != "$PREFIX" ]; then
+    cp -R "$INSTALL/." "$PREFIX/"
+    # the .pc files name the temporary prefix; point them at the real one (quoted: it has a space)
+    for pc in "$PREFIX"/lib/pkgconfig/lib*.pc; do
+        [ -f "$pc" ] || continue
+        awk -v old="$INSTALL" -v new="$PREFIX" '{ while ((i = index($0, old)) > 0) $0 = substr($0, 1, i - 1) "\"" new "\"" substr($0, i + length(old)); print }' "$pc" > "$pc.tmp" && mv "$pc.tmp" "$pc"
+    done
+fi
 echo "FFMPEG-OK $VER -> $PREFIX ($(grep -c 'DECODER 1' config_components.h) decoders, $(grep -c 'DEMUXER 1' config_components.h) demuxer)"
